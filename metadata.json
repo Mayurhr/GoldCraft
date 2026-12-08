@@ -1,0 +1,6 @@
+{
+  "name": "GoldCraft",
+  "description": "Smart gold and silver jewellery billing, rate tracking, inventory, and shop management system for Indian jewellers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
