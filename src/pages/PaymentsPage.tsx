@@ -19,6 +19,7 @@ interface PaymentsData {
     totalPending: number;
     paidBills: number;
     partialBills: number;
+    pendingConfirmationBills?: number;
     unpaidBills: number;
   };
   bills: Bill[];
@@ -82,13 +83,40 @@ export function PaymentsPage() {
           notes: notes.trim(),
         },
       });
-      toast.success(`Payment recorded for ${payBill.invoiceNumber}.`);
+      toast.success(
+        method === 'qr_code' && !reference.trim()
+          ? `Pending QR payment initiated for ${payBill.invoiceNumber}. Confirm once received.`
+          : `Payment recorded for ${payBill.invoiceNumber}.`
+      );
       setPayBill(null);
       await load();
     } catch (err: any) {
       toast.error(err?.message || 'Failed to record payment.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConfirmPayment = async (paymentId: string) => {
+    try {
+      await apiRequest(`/payments/${paymentId}/confirm`, { method: 'POST', body: {} });
+      toast.success('Payment verified and settled.');
+      await load();
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not confirm payment.');
+    }
+  };
+
+  const handleFailPayment = async (paymentId: string) => {
+    try {
+      await apiRequest(`/payments/${paymentId}/fail`, {
+        method: 'POST',
+        body: { reason: 'Marked failed during reconciliation' },
+      });
+      toast.info('Payment marked Failed.');
+      await load();
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not mark payment failed.');
     }
   };
 
@@ -161,18 +189,20 @@ export function PaymentsPage() {
         </div>
 
         {tab === 'balances' && (
-          <div className="inline-flex bg-white border border-[#E5DEC9] p-0.5 text-xs">
+          <div className="inline-flex bg-white border border-[#E5DEC9] p-0.5 text-xs overflow-x-auto">
             {[
               { v: '', l: 'All' },
+              { v: 'pending', l: 'Pending QR' },
               { v: 'partially_paid', l: 'Partially Paid' },
               { v: 'unpaid', l: 'Unpaid' },
+              { v: 'failed', l: 'Failed' },
               { v: 'paid', l: 'Paid' },
             ].map((s) => (
               <button
                 key={s.l}
                 type="button"
                 onClick={() => setStatusFilter(s.v)}
-                className={`px-3 py-1 font-medium ${
+                className={`px-3 py-1 font-medium whitespace-nowrap ${
                   statusFilter === s.v ? 'bg-[#111110] text-white' : 'text-[#57534E]'
                 }`}
               >
@@ -264,8 +294,9 @@ export function PaymentsPage() {
                   <th className="py-3 px-4 font-medium">Customer</th>
                   <th className="py-3 px-4 font-medium">Type · Method</th>
                   <th className="py-3 px-4 font-medium">Reference</th>
+                  <th className="py-3 px-4 font-medium">Status</th>
                   <th className="py-3 px-4 font-medium text-right">Amount</th>
-                  <th className="py-3 px-5 font-medium">Received By</th>
+                  <th className="py-3 px-5 font-medium text-right">Staff / Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EAE0]">
@@ -284,10 +315,48 @@ export function PaymentsPage() {
                     <td className="py-2.5 px-4 num text-[#78716C]">
                       {p.transactionReference || '—'}
                     </td>
-                    <td className="py-2.5 px-4 text-right num font-semibold text-[#15803D]">
+                    <td className="py-2.5 px-4">
+                      <span
+                        className={
+                          p.status === 'pending'
+                            ? 'text-[#B45309] font-medium'
+                            : p.status === 'failed'
+                              ? 'text-[#B91C1C] font-medium'
+                              : 'text-[#15803D] font-medium'
+                        }
+                      >
+                        {p.status === 'pending'
+                          ? 'Pending'
+                          : p.status === 'failed'
+                            ? 'Failed'
+                            : 'Confirmed'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right num font-semibold text-[#111110]">
                       {formatInr(p.amount)}
                     </td>
-                    <td className="py-2.5 px-5 text-[#78716C]">{p.receivedByName}</td>
+                    <td className="py-2.5 px-5 text-right text-[#78716C]">
+                      {p.status === 'pending' ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmPayment(p.id)}
+                            className="px-2 py-1 text-[11px] font-medium bg-[#15803D] text-white"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleFailPayment(p.id)}
+                            className="px-2 py-1 text-[11px] border border-[#FECACA] text-[#B91C1C]"
+                          >
+                            Fail
+                          </button>
+                        </div>
+                      ) : (
+                        p.receivedByName
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -329,8 +398,9 @@ export function PaymentsPage() {
                 onChange={(e) => setMethod(e.target.value as PaymentMethod)}
                 className="w-full px-3 py-2 text-sm bg-[#FAF8F3] border border-[#E5DEC9]"
               >
-                <option value="upi">UPI</option>
                 <option value="cash">Cash</option>
+                <option value="upi">UPI</option>
+                <option value="qr_code">QR Code (UPI)</option>
                 <option value="card">Card</option>
                 <option value="bank_transfer">Bank Transfer</option>
               </select>

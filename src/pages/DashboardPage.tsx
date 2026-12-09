@@ -27,6 +27,7 @@ import { apiRequest } from '../services/api';
 import type { Bill, Customer, MetalRate, Product } from '../types';
 import {
   formatDate,
+  formatDateTime,
   formatGrams,
   formatInr,
   formatInrCompact,
@@ -36,6 +37,8 @@ import {
 interface DashboardData {
   kpis: {
     todaySales: number;
+    todayGoldSales?: number;
+    todaySilverSales?: number;
     todayBillsCount: number;
     monthlySales: number;
     monthlyBillsCount: number;
@@ -125,7 +128,7 @@ export function DashboardPage() {
     {
       label: "Today's Sales",
       value: formatInr(data.kpis.todaySales, 0),
-      meta: `${data.kpis.todayBillsCount} ${data.kpis.todayBillsCount === 1 ? 'bill' : 'bills'} today`,
+      meta: `${data.kpis.todayBillsCount} bills · Gold ${formatInrCompact(data.kpis.todayGoldSales || 0)} · Silver ${formatInrCompact(data.kpis.todaySilverSales || 0)}`,
     },
     {
       label: 'Monthly Sales',
@@ -275,7 +278,7 @@ export function DashboardPage() {
             </h2>
             <p className="text-xs text-[#A8A298] mt-1.5">
               {data.currentRates.length > 0
-                ? `${data.currentRates[0].source === 'external_api' ? 'External API feed' : data.currentRates[0].sourceLabel || 'Manual shop entry'} · Rates in INR per gram & per 10 grams`
+                ? `${data.currentRates[0].source === 'external_api' ? 'External API feed' : data.currentRates[0].sourceLabel || 'Manual shop entry'} · Updated ${formatDateTime(data.currentRates[0].effectiveAt)}`
                 : 'No metal rates recorded yet · Click Manage Rates to set today’s bullion prices'}
             </p>
           </div>

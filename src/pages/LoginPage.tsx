@@ -2,11 +2,8 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
-import { SafeImage } from '../components/SafeImage';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-
-const HERO_IMG = '/src/assets/images/login_hero_jewellery_1796730801379.jpg';
 
 export function LoginPage() {
   const { status, login, setupAdmin } = useAuth();
@@ -14,13 +11,16 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   const needsSetup = status ? !status.initialized : false;
+  const shopName = status?.shopName || 'Shri Sidhi Vinayaka';
 
   const [name, setName] = useState('Shop Owner');
-  const [email, setEmail] = useState('admin@goldcraftjewellers.in');
-  const [phone, setPhone] = useState('+91 98200 11223');
+  const [username, setUsername] = useState('admin');
+  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
+  const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [loadDemoData, setLoadDemoData] = useState(true);
+  const [loadDemoData, setLoadDemoData] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -43,142 +43,142 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       if (needsSetup) {
-        await setupAdmin({ name, email, phone, password, loadDemoData });
-        toast.success(
-          loadDemoData
-            ? 'Admin account created with clearly labelled demo data.'
-            : 'Admin account created. Welcome to GoldCraft.'
-        );
+        await setupAdmin({ name, username, email, phone, password, loadDemoData });
+        toast.success(`Admin account created for ${shopName}.`);
       } else {
-        await login(email, password);
-        toast.success('Signed in to GoldCraft.');
+        await login(identifier, password);
+        toast.success(`Welcome back to ${shopName}.`);
       }
       navigate('/', { replace: true });
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Authentication failed. Please verify your credentials.');
+      setErrorMsg(err?.message || 'Invalid username or password.');
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="min-h-screen grid lg:grid-cols-12 bg-[#FAF8F3]">
-      {/* Left Editorial Photography Panel */}
-      <div className="relative hidden lg:flex lg:col-span-6 xl:col-span-7 bg-[#111110] flex-col justify-between overflow-hidden">
-        <SafeImage
-          src={HERO_IMG}
-          alt="Handcrafted 22K Indian gold bridal necklace and carved bangles on obsidian stone"
-          className="absolute inset-0 w-full h-full object-cover object-center"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0D0C0B]/92 via-[#0D0C0B]/35 to-[#0D0C0B]/55" />
-
-        <div className="relative z-10 p-12">
-          <BrandLogo size="lg" tone="light" />
-        </div>
-
-        <div className="relative z-10 p-12 max-w-xl">
-          <p className="text-xs tracking-widest text-[#D4AF5A] mb-3 font-medium">
-            {status?.shopName || 'GoldCraft Jewellers'} · India
-          </p>
-          <h1 className="font-display text-5xl font-semibold text-[#FAF8F3] leading-[1.08] tracking-tight">
-            Precision billing for fine gold and silver.
-          </h1>
-          <p className="mt-4 text-[15px] text-[#D6D1C6] leading-relaxed">
-            Generate GST-compliant jewellery invoices in under a minute, preserve historical bullion rates, manage stock by gram weight, and issue secure customer e-bills.
-          </p>
-          <div className="mt-8 pt-6 border-t border-white/15 flex items-center gap-6 text-xs text-[#C8C3B8]">
-            <span>24K · 22K · 20K · 18K Gold</span>
-            <span aria-hidden="true">·</span>
-            <span>999 &amp; 925 Fine Silver</span>
-            <span aria-hidden="true">·</span>
-            <span>INR ₹ Tabular Ledger</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Right Authentication Form Panel */}
-      <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-center px-6 sm:px-12 lg:px-14 py-12 bg-white border-l border-[#E5DEC9]">
-        <div className="w-full max-w-md mx-auto">
-          <div className="lg:hidden mb-8">
+    <div className="min-h-screen bg-[#FAF8F3] flex flex-col justify-center items-center px-4 py-10">
+      <div className="w-full max-w-[440px]">
+        {/* Shop Identity Header */}
+        <div className="text-center mb-8">
+          <div className="inline-flex justify-center mb-3">
             <BrandLogo size="lg" tone="dark" />
           </div>
+          <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#111110] tracking-tight">
+            {shopName}
+          </h1>
+          <p className="mt-1.5 text-xs tracking-widest uppercase text-[#A67C2E] font-medium">
+            {status?.tagline || 'Gold & Silver Jewellery Billing System'}
+          </p>
+        </div>
 
-          <div className="mb-8">
-            <p className="text-xs font-medium text-[#A67C2E] mb-2">
-              {needsSetup ? 'First-Run Shop Setup' : 'Authorized Staff Access'}
-            </p>
-            <h2 className="font-display text-4xl font-semibold text-[#111110] leading-tight">
-              {needsSetup ? 'Create Owner Account' : 'Sign In'}
+        {/* Clean White Card with Subtle Gold Accent Top Border */}
+        <div className="bg-white border border-[#E5DEC9] border-t-2 border-t-[#A67C2E] p-7 sm:p-9">
+          <div className="mb-6">
+            <h2 className="font-display text-2xl font-semibold text-[#111110]">
+              {needsSetup ? 'Create Admin Account' : 'Admin Login'}
             </h2>
-            <p className="mt-2 text-sm text-[#57534E] leading-relaxed">
+            <p className="mt-1 text-xs text-[#57534E] leading-relaxed">
               {needsSetup
-                ? 'No administrator account exists yet. Claim ownership of this GoldCraft installation by setting your email and password.'
-                : 'Enter your registered staff credentials to access billing, rates, customers, and inventory.'}
+                ? `Set up the administrator credentials for ${shopName}.`
+                : 'Enter your Admin username (or email) and password.'}
             </p>
           </div>
 
           {errorMsg && (
             <div
               role="alert"
-              className="mb-6 px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA]"
+              className="mb-5 px-3.5 py-2.5 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA]"
             >
               {errorMsg}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {needsSetup && (
+            {needsSetup ? (
+              <>
+                <div>
+                  <label htmlFor="setup-name" className="block text-xs font-medium text-[#1C1917] mb-1.5">
+                    Owner Full Name
+                  </label>
+                  <input
+                    id="setup-name"
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
+                    placeholder="e.g. Anand Sharma"
+                  />
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="setup-username" className="block text-xs font-medium text-[#1C1917] mb-1.5">
+                      Admin Username
+                    </label>
+                    <input
+                      id="setup-username"
+                      type="text"
+                      required
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
+                      placeholder="admin"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="setup-phone" className="block text-xs font-medium text-[#1C1917] mb-1.5">
+                      Shop Phone
+                    </label>
+                    <input
+                      id="setup-phone"
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
+                      placeholder="+91 98200 11223"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="setup-email" className="block text-xs font-medium text-[#1C1917] mb-1.5">
+                    Admin Email
+                  </label>
+                  <input
+                    id="setup-email"
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
+                    placeholder="owner@shrisidhivinayaka.in"
+                  />
+                </div>
+              </>
+            ) : (
               <div>
-                <label htmlFor="setup-name" className="block text-xs font-medium text-[#1C1917] mb-1.5">
-                  Owner full name
+                <label htmlFor="auth-identifier" className="block text-xs font-medium text-[#1C1917] mb-1.5">
+                  Admin Username
                 </label>
                 <input
-                  id="setup-name"
+                  id="auth-identifier"
                   type="text"
                   required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  autoComplete="username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
                   className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
-                  placeholder="e.g. Rajesh Verma"
-                />
-              </div>
-            )}
-
-            <div>
-              <label htmlFor="auth-email" className="block text-xs font-medium text-[#1C1917] mb-1.5">
-                Email address
-              </label>
-              <input
-                id="auth-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
-                placeholder="admin@goldcraftjewellers.in"
-              />
-            </div>
-
-            {needsSetup && (
-              <div>
-                <label htmlFor="setup-phone" className="block text-xs font-medium text-[#1C1917] mb-1.5">
-                  Shop contact number
-                </label>
-                <input
-                  id="setup-phone"
-                  type="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF8F3] border border-[#E5DEC9] text-[#111110] focus:outline-none focus:border-[#A67C2E]"
-                  placeholder="+91 98200 11223"
+                  placeholder="Enter username or email"
                 />
               </div>
             )}
 
             <div>
               <label htmlFor="auth-password" className="block text-xs font-medium text-[#1C1917] mb-1.5">
-                {needsSetup ? 'Choose admin password (min. 8 characters)' : 'Password'}
+                {needsSetup ? 'Password (min. 8 characters)' : 'Password'}
               </label>
               <div className="relative">
                 <input
@@ -206,7 +206,7 @@ export function LoginPage() {
               <>
                 <div>
                   <label htmlFor="setup-confirm" className="block text-xs font-medium text-[#1C1917] mb-1.5">
-                    Confirm password
+                    Confirm Password
                   </label>
                   <input
                     id="setup-confirm"
@@ -228,7 +228,7 @@ export function LoginPage() {
                     className="mt-1 accent-[#A67C2E]"
                   />
                   <span className="text-xs text-[#57534E] leading-relaxed">
-                    Populate clearly labelled <strong className="text-[#1C1917]">demo data</strong> (sample customers, gold &amp; silver catalogue, manual historical rates, and 4 bills). Removable anytime in Shop Settings.
+                    Load sample demo items &amp; manual rates for testing (removable anytime in Settings).
                   </span>
                 </label>
               </>
@@ -242,21 +242,19 @@ export function LoginPage() {
               <span>
                 {submitting
                   ? needsSetup
-                    ? 'Creating Owner Account…'
-                    : 'Signing In…'
+                    ? 'Creating Account…'
+                    : 'Logging In…'
                   : needsSetup
-                    ? 'Claim Admin Account'
-                    : 'Sign In to Dashboard'}
+                    ? 'Create Admin & Continue'
+                    : 'Login'}
               </span>
               <ArrowRight className="w-4 h-4 text-[#D4AF5A]" />
             </button>
           </form>
 
-          <div className="mt-8 pt-6 border-t border-[#E5DEC9] flex items-start gap-2.5 text-xs text-[#78716C]">
-            <ShieldCheck className="w-4 h-4 text-[#A67C2E] shrink-0 mt-0.5" />
-            <p className="leading-relaxed">
-              Passwords are salted and hashed with bcrypt on the server. Session tokens stay strictly in memory with role-based access control.
-            </p>
+          <div className="mt-6 pt-5 border-t border-[#F0EAE0] flex items-center gap-2 text-[11.5px] text-[#78716C]">
+            <ShieldCheck className="w-4 h-4 text-[#A67C2E] shrink-0" />
+            <span>Authorized store administration for {shopName}.</span>
           </div>
         </div>
       </div>

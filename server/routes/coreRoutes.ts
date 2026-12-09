@@ -70,6 +70,8 @@ const customerSchema = z.object({
   notes: z.string().trim().max(500).optional().default(''),
   smsConsent: z.boolean().optional().default(true),
   whatsappConsent: z.boolean().optional().default(true),
+  callConsent: z.boolean().optional().default(true),
+  preferredLanguage: z.string().trim().max(16).optional().default('kn-IN'),
 });
 
 function normalizePhoneKey(phone: string): string {
@@ -170,13 +172,17 @@ router.get('/customers/:id', requireAuth, async (req, res) => {
   const customer = await db.findById('customers', String(req.params.id));
   if (!customer) return res.status(404).json({ error: 'Customer not found.' });
 
-  const [bills, payments] = await Promise.all([
+  const [bills, payments, notifications, scheduledCalls] = await Promise.all([
     db.findWhere('bills', { customerId: customer.id }),
     db.findWhere('payments', { customerId: customer.id }),
+    db.findWhere('notifications', { customerId: customer.id }),
+    db.findWhere('scheduledCalls', { customerId: customer.id }),
   ]);
 
   bills.sort((a, b) => String(b.billDate).localeCompare(String(a.billDate)));
   payments.sort((a, b) => String(b.paymentDate).localeCompare(String(a.paymentDate)));
+  notifications.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  scheduledCalls.sort((a, b) => String(b.scheduledFor || b.createdAt).localeCompare(String(a.scheduledFor || a.createdAt)));
 
   const activeBills = bills.filter((b) => b.status !== 'cancelled');
   const totalPurchaseAmount = activeBills.reduce((s, b) => s + Number(b.grandTotal || 0), 0);
@@ -193,6 +199,8 @@ router.get('/customers/:id', requireAuth, async (req, res) => {
     },
     bills,
     payments,
+    notifications,
+    scheduledCalls,
   });
 });
 
@@ -638,7 +646,8 @@ router.post('/rates', requireAuth, requireRole('admin', 'manager'), async (req, 
 });
 
 router.post('/rates/sync-external', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
-  const fetched = await fetchExternalMetalRates();
+  const settings = await db.getSettings();
+  const fetched = await fetchExternalMetalRates(settings.metalRateApiEndpoint || undefined);
   if (!fetched.ok || !fetched.rates) {
     return res.status(400).json({ error: fetched.error || 'External rate API unavailable.' });
   }

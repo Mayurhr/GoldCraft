@@ -8,6 +8,7 @@ export type UserRole = 'admin' | 'manager' | 'staff';
 export interface AuthUser {
   id: string;
   name: string;
+  username?: string;
   email: string;
   phone: string;
   role: UserRole;
@@ -61,6 +62,7 @@ export function sanitizeUser(raw: any): AuthUser {
   return {
     id: String(raw.id),
     name: String(raw.name || ''),
+    username: raw.username ? String(raw.username) : undefined,
     email: String(raw.email || ''),
     phone: String(raw.phone || ''),
     role: (raw.role || 'staff') as UserRole,

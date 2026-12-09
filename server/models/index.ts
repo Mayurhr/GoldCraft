@@ -4,16 +4,18 @@ export type UserRole = 'admin' | 'manager' | 'staff';
 export type MetalType = 'gold' | 'silver';
 export type MakingChargeType = 'per_gram' | 'percentage' | 'fixed';
 export type WastageChargeType = 'percentage' | 'weight';
-export type PaymentMethod = 'cash' | 'upi' | 'card' | 'bank_transfer';
-export type PaymentStatus = 'paid' | 'partially_paid' | 'unpaid';
+export type RoundingMode = 'none' | 'nearest_1' | 'down_10' | 'down_100' | 'down_1000';
+export type PaymentMethod = 'cash' | 'upi' | 'qr_code' | 'card' | 'bank_transfer';
+export type PaymentStatus = 'paid' | 'partially_paid' | 'unpaid' | 'pending' | 'failed';
 export type BillStatus = 'finalized' | 'cancelled';
 export type ProductStatus = 'available' | 'low_stock' | 'sold_out' | 'archived';
-export type NotificationChannel = 'whatsapp' | 'sms';
-export type NotificationStatus = 'sent' | 'failed' | 'queued';
+export type NotificationChannel = 'whatsapp' | 'sms' | 'voice_call';
+export type NotificationStatus = 'sent' | 'delivered' | 'failed' | 'pending' | 'read';
 
 const UserSchema = new Schema(
   {
     name: { type: String, required: true, trim: true },
+    username: { type: String, trim: true, lowercase: true, index: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
     phone: { type: String, default: '', trim: true },
     passwordHash: { type: String, required: true },
@@ -32,6 +34,8 @@ const CustomerSchema = new Schema(
     notes: { type: String, default: '' },
     smsConsent: { type: Boolean, default: true },
     whatsappConsent: { type: Boolean, default: true },
+    callConsent: { type: Boolean, default: true },
+    preferredLanguage: { type: String, default: 'kn-IN' },
     isDemo: { type: Boolean, default: false },
   },
   { timestamps: true }
@@ -125,16 +129,19 @@ const BillSchema = new Schema(
     subtotal: { type: Number, required: true },
     discount: { type: Number, default: 0 },
     taxableAmount: { type: Number, required: true },
+    gstEnabled: { type: Boolean, default: true },
     gstPercent: { type: Number, required: true },
     cgstAmount: { type: Number, default: 0 },
     sgstAmount: { type: Number, default: 0 },
     taxAmount: { type: Number, required: true },
+    roundingMode: { type: String, enum: ['none', 'nearest_1', 'down_10', 'down_100', 'down_1000'], default: 'none' },
     roundOff: { type: Number, default: 0 },
     grandTotal: { type: Number, required: true },
     amountPaid: { type: Number, default: 0 },
     balanceAmount: { type: Number, required: true },
-    paymentMethod: { type: String, enum: ['cash', 'upi', 'card', 'bank_transfer'], default: 'cash' },
-    paymentStatus: { type: String, enum: ['paid', 'partially_paid', 'unpaid'], required: true, index: true },
+    paymentMethod: { type: String, enum: ['cash', 'upi', 'qr_code', 'card', 'bank_transfer'], default: 'cash' },
+    paymentStatus: { type: String, enum: ['paid', 'partially_paid', 'unpaid', 'pending', 'failed'], required: true, index: true },
+    upiPaymentLink: { type: String, default: '' },
     status: { type: String, enum: ['finalized', 'cancelled'], default: 'finalized', index: true },
     cancelReason: { type: String, default: '' },
     cancelledAt: { type: Date, default: null },
@@ -151,10 +158,13 @@ const BillSchema = new Schema(
       openingHours: String,
       logoUrl: String,
       thankYouMessage: String,
+      upiId: String,
+      upiPayeeName: String,
     },
     billingRulesSnapshot: {
+      gstEnabled: Boolean,
       gstPercent: Number,
-      roundOffEnabled: Boolean,
+      roundingMode: String,
     },
     createdBy: { type: String, required: true },
     createdByName: { type: String, default: '' },
@@ -204,12 +214,16 @@ const PaymentSchema = new Schema(
     customerName: { type: String, required: true },
     amount: { type: Number, required: true, min: 0.01 },
     paymentType: { type: String, enum: ['full', 'partial', 'advance'], default: 'full' },
-    paymentMethod: { type: String, enum: ['cash', 'upi', 'card', 'bank_transfer'], required: true },
+    paymentMethod: { type: String, enum: ['cash', 'upi', 'qr_code', 'card', 'bank_transfer'], required: true },
+    status: { type: String, enum: ['confirmed', 'pending', 'failed'], default: 'confirmed', index: true },
     transactionReference: { type: String, default: '' },
+    upiUri: { type: String, default: '' },
     notes: { type: String, default: '' },
     paymentDate: { type: Date, required: true, index: true },
     receivedBy: { type: String, required: true },
     receivedByName: { type: String, default: '' },
+    confirmedBy: { type: String, default: '' },
+    confirmedAt: { type: Date, default: null },
     isDemo: { type: Boolean, default: false },
   },
   { timestamps: true }
@@ -221,17 +235,51 @@ const NotificationSchema = new Schema(
     customerName: { type: String, default: '' },
     billId: { type: String, required: true, index: true },
     invoiceNumber: { type: String, default: '' },
-    channel: { type: String, enum: ['whatsapp', 'sms'], required: true },
+    jewellerySummary: { type: String, default: '' },
+    billAmount: { type: Number, default: 0 },
+    channel: { type: String, enum: ['whatsapp', 'sms', 'voice_call'], required: true },
     phone: { type: String, required: true },
-    messageType: { type: String, enum: ['ebill', 'congratulations', 'payment_receipt'], default: 'ebill' },
+    messageType: { type: String, enum: ['ebill', 'congratulations', 'payment_receipt', 'followup_call'], default: 'ebill' },
     messageBody: { type: String, required: true },
-    status: { type: String, enum: ['sent', 'failed', 'queued'], required: true, index: true },
+    status: { type: String, enum: ['sent', 'delivered', 'failed', 'pending', 'read'], required: true, index: true },
     providerName: { type: String, default: 'unconfigured' },
     providerMessageId: { type: String, default: '' },
     errorMessage: { type: String, default: '' },
     sentAt: { type: Date, default: null },
+    deliveredAt: { type: Date, default: null },
     retryCount: { type: Number, default: 0 },
     createdBy: { type: String, default: '' },
+  },
+  { timestamps: true }
+);
+
+const ScheduledCallSchema = new Schema(
+  {
+    customerId: { type: String, required: true, index: true },
+    customerName: { type: String, required: true },
+    phone: { type: String, required: true },
+    billId: { type: String, required: true, unique: true, index: true },
+    invoiceNumber: { type: String, required: true },
+    jewellerySummary: { type: String, default: '' },
+    language: { type: String, default: 'kn-IN' },
+    scriptText: { type: String, required: true },
+    voiceName: { type: String, default: 'Kore' },
+    scheduledFor: { type: Date, required: true, index: true },
+    status: {
+      type: String,
+      enum: ['scheduled', 'in_progress', 'completed', 'no_answer', 'failed', 'cancelled'],
+      default: 'scheduled',
+      index: true,
+    },
+    providerName: { type: String, default: 'twilio_voice' },
+    providerCallSid: { type: String, default: '' },
+    audioPath: { type: String, default: '' },
+    errorMessage: { type: String, default: '' },
+    durationSeconds: { type: Number, default: 0 },
+    calledAt: { type: Date, default: null },
+    completedAt: { type: Date, default: null },
+    createdBy: { type: String, default: '' },
+    isDemo: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -239,18 +287,19 @@ const NotificationSchema = new Schema(
 const ShopSettingsSchema = new Schema(
   {
     key: { type: String, default: 'primary', unique: true },
-    shopName: { type: String, default: 'GoldCraft Jewellers' },
-    tagline: { type: String, default: 'BIS Hallmarked Gold & Fine Silver' },
-    address: { type: String, default: '42 Zaveri Bazaar, Kalbadevi, Mumbai, Maharashtra 400002' },
-    phone: { type: String, default: '+91 22 2342 8890' },
-    secondaryPhone: { type: String, default: '+91 98200 11223' },
-    email: { type: String, default: 'care@goldcraftjewellers.in' },
+    shopName: { type: String, default: 'Shri Sidhi Vinayaka' },
+    tagline: { type: String, default: 'BIS Hallmarked Gold & Fine Silver Jewellery' },
+    address: { type: String, default: 'Main Market Road, Karnataka' },
+    phone: { type: String, default: '+91 98200 11223' },
+    secondaryPhone: { type: String, default: '' },
+    email: { type: String, default: 'care@shrisidhivinayaka.in' },
     gstin: { type: String, default: '' },
-    openingHours: { type: String, default: 'Mon – Sun, 10:30 AM – 8:30 PM (Tue Closed)' },
+    openingHours: { type: String, default: 'Mon – Sun, 10:30 AM – 8:30 PM' },
     logoUrl: { type: String, default: '' },
-    thankYouMessage: { type: String, default: 'Thank you for choosing GoldCraft. We wish you happiness and lasting prosperity.' },
-    invoicePrefix: { type: String, default: 'GC' },
+    thankYouMessage: { type: String, default: 'Thank you for choosing Shri Sidhi Vinayaka. We wish you happiness and lasting prosperity.' },
+    invoicePrefix: { type: String, default: 'SSV' },
     nextInvoiceSequence: { type: Number, default: 1001 },
+    defaultGstEnabled: { type: Boolean, default: true },
     defaultGstPercent: { type: Number, default: 3 },
     defaultGoldMakingType: { type: String, enum: ['per_gram', 'percentage', 'fixed'], default: 'percentage' },
     defaultGoldMakingValue: { type: Number, default: 10 },
@@ -258,15 +307,34 @@ const ShopSettingsSchema = new Schema(
     defaultSilverMakingValue: { type: Number, default: 15 },
     defaultWastageType: { type: String, enum: ['percentage', 'weight'], default: 'percentage' },
     defaultWastageValue: { type: Number, default: 0 },
+    defaultDiscount: { type: Number, default: 0 },
+    defaultRoundingMode: { type: String, enum: ['none', 'nearest_1', 'down_10', 'down_100', 'down_1000'], default: 'down_10' },
     roundOffEnabled: { type: Boolean, default: true },
-    defaultPaymentMethod: { type: String, enum: ['cash', 'upi', 'card', 'bank_transfer'], default: 'upi' },
+    defaultPaymentMethod: { type: String, enum: ['cash', 'upi', 'qr_code', 'card', 'bank_transfer'], default: 'upi' },
+    upiId: { type: String, default: '' },
+    upiPayeeName: { type: String, default: 'Shri Sidhi Vinayaka' },
+    metalRateProvider: { type: String, enum: ['manual', 'goldapi', 'metalpriceapi', 'custom'], default: 'manual' },
+    metalRateApiEndpoint: { type: String, default: '' },
+    whatsappProvider: { type: String, enum: ['meta_cloud', 'twilio_whatsapp'], default: 'meta_cloud' },
     congratulationsTemplate: {
       type: String,
       default:
-        'Dear {customerName},\n\nThank you for choosing {shopName}!\n\nCongratulations on your beautiful new {metalSummary} purchase. We wish you happiness and prosperity.\n\nYour digital purchase invoice is ready.\nInvoice Number: {invoiceNumber}\nTotal Amount: {grandTotal}\nView your invoice: {invoiceLink}\n\nThank you for shopping with us!',
+        'Dear {customer_name}, thank you for purchasing from {shop_name}! Your bill amount is ₹{bill_amount}. Please find your invoice here: {invoice_link}. We appreciate your visit. Visit us again!',
     },
-    smsSenderId: { type: String, default: 'GLDCRF' },
-    whatsappTemplateName: { type: String, default: 'goldcraft_invoice_receipt' },
+    smsSenderId: { type: String, default: 'SSVJWL' },
+    whatsappTemplateName: { type: String, default: 'ssv_invoice_receipt' },
+    aiCallEnabled: { type: Boolean, default: false },
+    aiCallDelayMinutes: { type: Number, default: 15 },
+    aiCallLanguage: { type: String, default: 'kn-IN' },
+    aiCallVoiceName: { type: String, default: 'Kore' },
+    aiCallScript: {
+      type: String,
+      default:
+        'ನಮಸ್ಕಾರ! ಶ್ರೀ ಸಿದ್ಧಿ ವಿನಾಯಕ ಜ್ಯುವೆಲ್ಲರ್ಸ್‌ನಿಂದ ಮಾತನಾಡುತ್ತಿದ್ದೇವೆ. ನಮ್ಮ ಅಂಗಡಿಯಲ್ಲಿ ಚಿನ್ನಾಭರಣ ಖರೀದಿಸಿದ್ದಕ್ಕಾಗಿ ನಿಮಗೆ ಹೃತ್ಪೂರ್ವಕ ಧನ್ಯವಾದಗಳು. ನೀವು ಖರೀದಿಸಿದ ಆಭರಣ ನಿಮಗೆ ಇಷ್ಟವಾಗುತ್ತದೆ ಎಂದು ಭಾವಿಸುತ್ತೇವೆ. ಮತ್ತೊಮ್ಮೆ ನಮ್ಮ ಅಂಗಡಿಗೆ ಭೇಟಿ ನೀಡಿ. ಧನ್ಯವಾದಗಳು! ಶುಭ ದಿನ.',
+    },
+    aiCallWindowStartHour: { type: Number, default: 9 },
+    aiCallWindowEndHour: { type: Number, default: 20 },
+    notifyOnPurchase: { type: Boolean, default: true },
   },
   { timestamps: true }
 );
@@ -277,7 +345,7 @@ const ExpenseSchema = new Schema(
     category: { type: String, required: true, trim: true },
     amount: { type: Number, required: true, min: 0 },
     expenseDate: { type: Date, required: true, index: true },
-    paymentMethod: { type: String, enum: ['cash', 'upi', 'card', 'bank_transfer'], default: 'cash' },
+    paymentMethod: { type: String, enum: ['cash', 'upi', 'qr_code', 'card', 'bank_transfer'], default: 'cash' },
     notes: { type: String, default: '' },
     createdBy: { type: String, required: true },
     isDemo: { type: Boolean, default: false },
@@ -312,6 +380,7 @@ export const BillModel = getModel<any>('Bill', BillSchema);
 export const BillItemModel = getModel<any>('BillItem', BillItemSchema);
 export const PaymentModel = getModel<any>('Payment', PaymentSchema);
 export const NotificationModel = getModel<any>('Notification', NotificationSchema);
+export const ScheduledCallModel = getModel<any>('ScheduledCall', ScheduledCallSchema);
 export const ShopSettingsModel = getModel<any>('ShopSettings', ShopSettingsSchema);
 export const ExpenseModel = getModel<any>('Expense', ExpenseSchema);
 export const AuditLogModel = getModel<any>('AuditLog', AuditLogSchema);

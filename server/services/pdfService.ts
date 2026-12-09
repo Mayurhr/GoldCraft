@@ -93,12 +93,12 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
       .fillColor('#FFFFFF')
       .font('Times-Bold')
       .fontSize(22)
-      .text(shop.shopName || 'GoldCraft Jewellers', left + 56, 49, { width: 290 });
+      .text(shop.shopName || 'Shri Sidhi Vinayaka', left + 56, 49, { width: 290 });
     doc
       .fillColor(goldLight)
       .font('Helvetica')
       .fontSize(8.5)
-      .text(shop.tagline || 'BIS Hallmarked Gold & Fine Silver', left + 56, 75, { width: 290 });
+      .text(shop.tagline || 'BIS Hallmarked Gold & Fine Silver Jewellery', left + 56, 75, { width: 290 });
     doc
       .fillColor('#D6D3CD')
       .fontSize(7.8)
@@ -111,11 +111,17 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
     );
 
     // Right side Invoice Label
+    const invoiceHeading =
+      bill.status === 'cancelled'
+        ? 'CANCELLED INVOICE'
+        : bill.gstEnabled === false
+          ? 'RETAIL INVOICE'
+          : 'TAX INVOICE';
     doc
       .fillColor(goldLight)
       .font('Helvetica-Bold')
       .fontSize(9)
-      .text(bill.status === 'cancelled' ? 'CANCELLED INVOICE' : 'TAX INVOICE', left + pageW - 180, 49, {
+      .text(invoiceHeading, left + pageW - 180, 49, {
         width: 164,
         align: 'right',
       });
@@ -183,11 +189,15 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
         ? 'PAID IN FULL'
         : bill.paymentStatus === 'partially_paid'
           ? 'PARTIALLY PAID'
-          : 'UNPAID';
+          : bill.paymentStatus === 'pending'
+            ? 'PENDING CONFIRMATION'
+            : bill.paymentStatus === 'failed'
+              ? 'PAYMENT FAILED'
+              : 'UNPAID';
     const statusColor =
       bill.paymentStatus === 'paid'
         ? '#15803D'
-        : bill.paymentStatus === 'partially_paid'
+        : bill.paymentStatus === 'partially_paid' || bill.paymentStatus === 'pending'
           ? '#B45309'
           : '#B91C1C';
 
@@ -211,7 +221,7 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
         y + 37,
         { width: 178, align: 'right' }
       );
-    doc.text(`Prepared by: ${bill.createdByName || 'GoldCraft Staff'}`, left + pageW - 190, y + 49, {
+    doc.text(`Prepared by: ${bill.createdByName || 'Shri Sidhi Vinayaka Staff'}`, left + pageW - 190, y + 49, {
       width: 178,
       align: 'right',
     });
@@ -384,13 +394,17 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
     // Totals Table
     const rows: [string, string, boolean?][] = [
       ['Gross Subtotal', formatInr(bill.subtotal)],
-      ['Total Discount', `- ${formatInr(bill.discount || 0)}`],
-      ['Taxable Amount', formatInr(bill.taxableAmount)],
-      [`CGST (${((bill.gstPercent || 3) / 2).toFixed(2)}%)`, formatInr(bill.cgstAmount || 0)],
-      [`SGST (${((bill.gstPercent || 3) / 2).toFixed(2)}%)`, formatInr(bill.sgstAmount || 0)],
+      ['Discount', `- ${formatInr(bill.discount || 0)}`],
+      ['Amount Before GST', formatInr(bill.taxableAmount)],
     ];
+    if (bill.gstEnabled === false) {
+      rows.push(['GST (Not Applied)', formatInr(0)]);
+    } else {
+      rows.push([`CGST (${((bill.gstPercent || 3) / 2).toFixed(2)}%)`, formatInr(bill.cgstAmount || 0)]);
+      rows.push([`SGST (${((bill.gstPercent || 3) / 2).toFixed(2)}%)`, formatInr(bill.sgstAmount || 0)]);
+    }
     if (Number(bill.roundOff || 0) !== 0) {
-      rows.push(['Round Off', `${bill.roundOff > 0 ? '+' : ''}${formatInr(bill.roundOff)}`]);
+      rows.push(['Rounding Adjustment', `${bill.roundOff > 0 ? '+' : ''}${formatInr(bill.roundOff)}`]);
     }
 
     const totalsH = rows.length * 16 + 76;
@@ -457,7 +471,7 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
       .font('Times-Italic')
       .fontSize(10)
       .text(
-        shop.thankYouMessage || 'Thank you for choosing GoldCraft. We wish you happiness and prosperity.',
+        shop.thankYouMessage || 'Thank you for choosing Shri Sidhi Vinayaka. We wish you happiness and prosperity.',
         left,
         footerY + 12,
         { width: 320 }
@@ -484,7 +498,7 @@ export function generateInvoicePdfBuffer(bill: any, items: any[], payments: any[
       .fillColor(obsidian)
       .font('Helvetica-Bold')
       .fontSize(7.8)
-      .text(`For ${shop.shopName || 'GoldCraft Jewellers'}`, left + pageW - 155, footerY + 42, {
+      .text(`For ${shop.shopName || 'Shri Sidhi Vinayaka'}`, left + pageW - 155, footerY + 42, {
         width: 155,
         align: 'center',
       });

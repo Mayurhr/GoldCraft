@@ -19,6 +19,7 @@ export function UsersPage() {
   // Add user modal
   const [addOpen, setAddOpen] = useState(false);
   const [name, setName] = useState('');
+  const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
@@ -57,11 +58,19 @@ export function UsersPage() {
     try {
       await apiRequest('/users', {
         method: 'POST',
-        body: { name, email, phone, password, role },
+        body: {
+          name,
+          username: username.trim() || undefined,
+          email,
+          phone,
+          password,
+          role,
+        },
       });
       toast.success(`Added ${role} account for ${name}.`);
       setAddOpen(false);
       setName('');
+      setUsername('');
       setEmail('');
       setPhone('');
       setPassword('');
@@ -196,7 +205,10 @@ export function UsersPage() {
                     <div className="font-medium text-sm text-[#111110]">
                       {u.name} {u.id === user?.id ? <span className="text-xs text-[#A67C2E]">(You)</span> : ''}
                     </div>
-                    <div className="text-[#78716C]">{u.email}</div>
+                    <div className="text-[#78716C]">
+                      {u.username ? <span className="num text-[#1C1917] font-medium">@{u.username} · </span> : ''}
+                      {u.email}
+                    </div>
                   </td>
                   <td className="py-3 px-4 num text-[#57534E]">{u.phone || '—'}</td>
                   <td className="py-3 px-4">
@@ -279,15 +291,28 @@ export function UsersPage() {
       {/* Add User Modal */}
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add Staff Member" maxWidth="max-w-md">
         <form onSubmit={handleCreateUser} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium mb-1">Full name *</label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full px-3 py-2 text-sm bg-[#FAF8F3] border border-[#E5DEC9]"
-            />
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium mb-1">Full name *</label>
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#FAF8F3] border border-[#E5DEC9]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Username *</label>
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="e.g. billing1"
+                className="w-full px-3 py-2 text-sm bg-[#FAF8F3] border border-[#E5DEC9]"
+              />
+            </div>
           </div>
           <div>
             <label className="block text-xs font-medium mb-1">Email address *</label>

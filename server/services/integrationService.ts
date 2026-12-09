@@ -1,12 +1,17 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import QRCode from 'qrcode';
+import { isGeminiTtsConfigured, isTwilioVoiceConfigured } from './voiceCallService.ts';
 
 export interface IntegrationStatus {
   cloudinary: { configured: boolean; label: string; requiredEnv: string[] };
   metalRateApi: { configured: boolean; label: string; requiredEnv: string[] };
   whatsapp: { configured: boolean; label: string; requiredEnv: string[] };
   sms: { configured: boolean; label: string; requiredEnv: string[] };
+  geminiTts: { configured: boolean; label: string; requiredEnv: string[] };
+  twilioVoice: { configured: boolean; label: string; requiredEnv: string[] };
 }
 
 export function getIntegrationStatuses(): IntegrationStatus {
@@ -18,43 +23,67 @@ export function getIntegrationStatuses(): IntegrationStatus {
   const metalRateConfigured = Boolean(
     process.env.METAL_RATE_API_URL && process.env.METAL_RATE_API_KEY
   );
-  const whatsappConfigured = Boolean(
+  const metaWhatsappConfigured = Boolean(
     process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
   );
+  const twilioWhatsappConfigured = Boolean(
+    process.env.TWILIO_ACCOUNT_SID &&
+      process.env.TWILIO_AUTH_TOKEN &&
+      process.env.TWILIO_WHATSAPP_FROM
+  );
+  const whatsappConfigured = metaWhatsappConfigured || twilioWhatsappConfigured;
   const smsConfigured = Boolean(
     process.env.TWILIO_ACCOUNT_SID &&
       process.env.TWILIO_AUTH_TOKEN &&
       process.env.TWILIO_FROM_NUMBER
   );
+  const geminiTtsConfigured = isGeminiTtsConfigured();
+  const twilioVoiceConfigured = isTwilioVoiceConfigured();
 
   return {
     cloudinary: {
       configured: cloudinaryConfigured,
       label: cloudinaryConfigured
         ? 'Connected to Cloudinary'
-        : 'Setup required — storing uploads locally in /uploads/',
+        : 'Local fallback — storing uploads in /uploads/',
       requiredEnv: ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'],
     },
     metalRateApi: {
       configured: metalRateConfigured,
       label: metalRateConfigured
-        ? 'External rate feed configured'
+        ? 'Live metal rate API key configured'
         : 'Not configured — using manual shop rate entry',
       requiredEnv: ['METAL_RATE_API_URL', 'METAL_RATE_API_KEY'],
     },
     whatsapp: {
       configured: whatsappConfigured,
-      label: whatsappConfigured
+      label: metaWhatsappConfigured
         ? 'WhatsApp Business Cloud API configured'
-        : 'Setup required — delivery will fail until credentials are added',
+        : twilioWhatsappConfigured
+          ? 'Twilio WhatsApp configured'
+          : 'Setup required — add WhatsApp credentials in server secrets',
       requiredEnv: ['WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID'],
     },
     sms: {
       configured: smsConfigured,
       label: smsConfigured
         ? 'Twilio SMS provider configured'
-        : 'Setup required — delivery will fail until credentials are added',
+        : 'Setup required — add Twilio SMS credentials in server secrets',
       requiredEnv: ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER'],
+    },
+    geminiTts: {
+      configured: geminiTtsConfigured,
+      label: geminiTtsConfigured
+        ? 'Gemini Kannada Voice synthesis ready'
+        : 'Setup required — add GEMINI_API_KEY for Kannada speech synthesis',
+      requiredEnv: ['GEMINI_API_KEY'],
+    },
+    twilioVoice: {
+      configured: twilioVoiceConfigured,
+      label: twilioVoiceConfigured
+        ? 'Twilio Programmable Voice configured'
+        : 'Setup required — add Twilio Voice credentials & APP_URL',
+      requiredEnv: ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_VOICE_FROM_NUMBER', 'APP_URL'],
     },
   };
 }
@@ -65,6 +94,42 @@ function normalizeIndianPhone(raw: string): string {
   if (digits.startsWith('91') && digits.length === 12) return `+${digits}`;
   if (raw.trim().startsWith('+')) return `+${digits}`;
   return digits ? `+${digits}` : '';
+}
+
+/**
+ * Generates an NPCI-compliant UPI deep link for a bill amount.
+ */
+export function buildUpiIntentUri(params: {
+  upiId: string;
+  payeeName: string;
+  amount: number;
+  invoiceNumber: string;
+}): string {
+  const pa = String(params.upiId || '').trim();
+  if (!pa) return '';
+  const pn = String(params.payeeName || 'Shri Sidhi Vinayaka').trim();
+  const am = Math.max(0.01, Number(params.amount || 0)).toFixed(2);
+  const tn = `Invoice ${params.invoiceNumber}`;
+  const query = new URLSearchParams({
+    pa,
+    pn,
+    am,
+    cu: 'INR',
+    tn,
+  });
+  return `upi://pay?${query.toString()}`;
+}
+
+export async function generateUpiQrDataUrl(upiUri: string): Promise<string> {
+  if (!upiUri) return '';
+  return QRCode.toDataURL(upiUri, {
+    width: 280,
+    margin: 2,
+    color: {
+      dark: '#111110',
+      light: '#FFFFFF',
+    },
+  });
 }
 
 /**
@@ -128,13 +193,70 @@ export async function storeJewelleryImage(file: {
 }
 
 /**
- * Honestly dispatches a WhatsApp Business Cloud API message ONLY when configured.
+ * Honestly dispatches a WhatsApp message using Meta Cloud API or Twilio WhatsApp ONLY when configured.
  * Never fabricates a "sent" result if credentials are missing or API returns error.
  */
 export async function dispatchWhatsAppMessage(params: {
   phone: string;
   body: string;
+  provider?: 'meta_cloud' | 'twilio_whatsapp';
+  pdfUrl?: string;
+  invoiceNumber?: string;
 }): Promise<{ ok: boolean; providerName: string; providerMessageId?: string; error?: string }> {
+  const preferred = params.provider || 'meta_cloud';
+  const twilioSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const twilioToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const twilioWaFrom = (process.env.TWILIO_WHATSAPP_FROM || '').trim();
+
+  if (preferred === 'twilio_whatsapp') {
+    if (!twilioSid || !twilioToken || !twilioWaFrom) {
+      return {
+        ok: false,
+        providerName: 'twilio_whatsapp',
+        error:
+          'Twilio WhatsApp credentials (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM) are not configured on the server.',
+      };
+    }
+    const toE164 = normalizeIndianPhone(params.phone);
+    if (!toE164 || toE164.length < 11) {
+      return { ok: false, providerName: 'twilio_whatsapp', error: 'Invalid recipient phone number.' };
+    }
+    const to = toE164.startsWith('whatsapp:') ? toE164 : `whatsapp:${toE164}`;
+    const from = twilioWaFrom.startsWith('whatsapp:') ? twilioWaFrom : `whatsapp:${twilioWaFrom}`;
+    try {
+      const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioSid)}/Messages.json`;
+      const payload = new URLSearchParams({ To: to, From: from, Body: params.body });
+      if (params.pdfUrl && params.pdfUrl.startsWith('https://')) {
+        payload.append('MediaUrl', params.pdfUrl);
+      }
+      const basicAuth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: payload.toString(),
+      });
+      const data = (await resp.json()) as any;
+      if (!resp.ok) {
+        return {
+          ok: false,
+          providerName: 'twilio_whatsapp',
+          error: data?.message || `Twilio WhatsApp error (${resp.status})`,
+        };
+      }
+      return { ok: true, providerName: 'twilio_whatsapp', providerMessageId: data?.sid || '' };
+    } catch (err: any) {
+      return {
+        ok: false,
+        providerName: 'twilio_whatsapp',
+        error: err?.message || 'Network error contacting Twilio WhatsApp.',
+      };
+    }
+  }
+
+  // Default: Meta WhatsApp Business Cloud API
   const token = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
   const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
   const version = (process.env.WHATSAPP_API_VERSION || 'v20.0').trim();
@@ -176,10 +298,32 @@ export async function dispatchWhatsAppMessage(params: {
         error: data?.error?.message || `WhatsApp API error (${resp.status})`,
       };
     }
+    const messageId = data?.messages?.[0]?.id || '';
+
+    // Optionally also attach public HTTPS invoice PDF document when available
+    if (params.pdfUrl && params.pdfUrl.startsWith('https://')) {
+      await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to,
+          type: 'document',
+          document: {
+            link: params.pdfUrl,
+            filename: `${params.invoiceNumber || 'Invoice'}.pdf`,
+          },
+        }),
+      }).catch(() => {});
+    }
+
     return {
       ok: true,
       providerName: 'whatsapp_cloud_api',
-      providerMessageId: data?.messages?.[0]?.id || '',
+      providerMessageId: messageId,
     };
   } catch (err: any) {
     return {
@@ -250,16 +394,46 @@ export async function dispatchSmsMessage(params: {
   }
 }
 
+function isDisallowedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split('.').map(Number);
+    if (
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168)
+    ) {
+      return true;
+    }
+  }
+  if (ipVer === 6 && (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80'))) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Attempts to fetch live metal rates from a configured external API URL (server env only — never user-supplied URLs to prevent SSRF).
+ * Fetches live gold & silver rates from a configured external API URL (GoldAPI, MetalpriceAPI, or custom HTTPS endpoint).
+ * Strict SSRF guard: HTTPS only, non-private hostnames only, and API key kept strictly in process.env.
  */
-export async function fetchExternalMetalRates(): Promise<{
+export async function fetchExternalMetalRates(endpointOverride?: string): Promise<{
   ok: boolean;
   rates?: { metalType: 'gold' | 'silver'; purity: string; ratePerGram: number }[];
   sourceLabel?: string;
   error?: string;
 }> {
-  const apiUrl = (process.env.METAL_RATE_API_URL || '').trim();
+  const apiUrl = (endpointOverride || process.env.METAL_RATE_API_URL || '').trim();
   const apiKey = (process.env.METAL_RATE_API_KEY || '').trim();
   if (!apiUrl || !apiKey) {
     return {
@@ -271,19 +445,47 @@ export async function fetchExternalMetalRates(): Promise<{
 
   try {
     const parsed = new URL(apiUrl);
-    if (parsed.protocol !== 'https:') {
-      return { ok: false, error: 'METAL_RATE_API_URL must use HTTPS.' };
+    if (parsed.protocol !== 'https:' || isDisallowedHostname(parsed.hostname)) {
+      return { ok: false, error: 'Metal rate API URL must be a valid public HTTPS endpoint.' };
     }
+
     const resp = await fetch(parsed.toString(), {
-      headers: { 'x-access-token': apiKey, Authorization: `Bearer ${apiKey}` },
+      headers: {
+        'x-access-token': apiKey,
+        Authorization: `Bearer ${apiKey}`,
+      },
     });
     if (!resp.ok) {
       return { ok: false, error: `External rate API returned HTTP ${resp.status}.` };
     }
     const json = (await resp.json()) as any;
-    // Support standard GoldAPI / Metalprice style payloads returning gram rates in INR
-    const g24 = Number(json?.price_gram_24k || json?.gold_24k_inr || 0);
-    const s999 = Number(json?.silver_gram_999 || json?.silver_999_inr || 0);
+
+    const TROY_OZ_TO_GRAMS = 31.1034768;
+    let g24 = Number(json?.price_gram_24k || json?.gold_24k_inr || 0);
+    let s999 = Number(json?.silver_gram_999 || json?.silver_999_inr || 0);
+
+    // Support GoldAPI single metal response (e.g. XAU/INR returning `price` per troy oz)
+    if (g24 === 0 && json?.metal === 'XAU' && Number(json?.price) > 0) {
+      g24 = Number(json.price) / TROY_OZ_TO_GRAMS;
+    }
+    if (s999 === 0 && json?.metal === 'XAG' && Number(json?.price) > 0) {
+      s999 = Number(json.price) / TROY_OZ_TO_GRAMS;
+    }
+
+    // Support MetalpriceAPI format (e.g. base=INR with rates.XAU / rates.XAG or INRXAU / INRXAG)
+    if (g24 === 0 && json?.rates) {
+      if (Number(json.rates.INRXAU) > 0) {
+        g24 = Number(json.rates.INRXAU) / TROY_OZ_TO_GRAMS;
+      } else if (Number(json.rates.XAU) > 0 && Number(json.rates.XAU) < 1) {
+        g24 = (1 / Number(json.rates.XAU)) / TROY_OZ_TO_GRAMS;
+      }
+      if (Number(json.rates.INRXAG) > 0) {
+        s999 = Number(json.rates.INRXAG) / TROY_OZ_TO_GRAMS;
+      } else if (Number(json.rates.XAG) > 0 && Number(json.rates.XAG) < 1) {
+        s999 = (1 / Number(json.rates.XAG)) / TROY_OZ_TO_GRAMS;
+      }
+    }
+
     const results: { metalType: 'gold' | 'silver'; purity: string; ratePerGram: number }[] = [];
     if (g24 > 0) {
       results.push(
@@ -300,7 +502,10 @@ export async function fetchExternalMetalRates(): Promise<{
       );
     }
     if (results.length === 0) {
-      return { ok: false, error: 'External API response did not include recognized INR per-gram rate fields.' };
+      return {
+        ok: false,
+        error: 'External API response did not include recognized INR gold/silver rate fields.',
+      };
     }
     return { ok: true, rates: results, sourceLabel: `External API (${parsed.hostname})` };
   } catch (err: any) {

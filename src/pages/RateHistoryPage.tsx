@@ -48,11 +48,13 @@ interface CompareResponse {
 export function RateHistoryPage() {
   const toast = useToast();
   const [metalType, setMetalType] = useState<MetalType>('gold');
+  const [compareMetals, setCompareMetals] = useState(false);
   const [purity, setPurity] = useState('22K');
   const [range, setRange] = useState('30d');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [data, setData] = useState<CompareResponse | null>(null);
+  const [silverCompareData, setSilverCompareData] = useState<CompareResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
   const purityOptions = metalType === 'gold' ? ['24K', '22K', '20K', '18K'] : ['999', '925'];
@@ -60,23 +62,42 @@ export function RateHistoryPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ metalType, purity, range });
+      const qs = new URLSearchParams({
+        metalType: compareMetals ? 'gold' : metalType,
+        purity: compareMetals ? '22K' : purity,
+        range,
+      });
       if (range === 'custom' && startDate) qs.set('startDate', startDate);
       if (range === 'custom' && endDate) qs.set('endDate', endDate);
-      const res = await apiRequest<CompareResponse>(`/rates/compare?${qs.toString()}`);
-      setData(res);
+
+      if (compareMetals) {
+        const sQs = new URLSearchParams({ metalType: 'silver', purity: '999', range });
+        if (range === 'custom' && startDate) sQs.set('startDate', startDate);
+        if (range === 'custom' && endDate) sQs.set('endDate', endDate);
+        const [goldRes, silverRes] = await Promise.all([
+          apiRequest<CompareResponse>(`/rates/compare?${qs.toString()}`),
+          apiRequest<CompareResponse>(`/rates/compare?${sQs.toString()}`),
+        ]);
+        setData(goldRes);
+        setSilverCompareData(silverRes);
+      } else {
+        const res = await apiRequest<CompareResponse>(`/rates/compare?${qs.toString()}`);
+        setData(res);
+        setSilverCompareData(null);
+      }
     } catch (err: any) {
       toast.error(err?.message || 'Failed to load historical rates.');
     } finally {
       setLoading(false);
     }
-  }, [metalType, purity, range, startDate, endDate, toast]);
+  }, [metalType, compareMetals, purity, range, startDate, endDate, toast]);
 
   useEffect(() => {
     load();
   }, [load]);
 
   const handleMetalSwitch = (m: MetalType) => {
+    setCompareMetals(false);
     setMetalType(m);
     setPurity(m === 'gold' ? '22K' : '999');
   };
@@ -88,7 +109,29 @@ export function RateHistoryPage() {
     rate10g: Number((r.ratePerGram * 10).toFixed(2)),
   }));
 
-  const decimals = metalType === 'silver' ? 2 : 0;
+  const combinedComparisonSeries = (() => {
+    if (!compareMetals) return [];
+    const byDay = new Map<string, { date: string; fullDate: string; gold22k?: number; silver999?: number }>();
+    for (const g of data?.series || []) {
+      const key = String(g.effectiveAt).slice(0, 10);
+      byDay.set(key, {
+        date: formatDate(g.effectiveAt),
+        fullDate: formatDateTime(g.effectiveAt),
+        gold22k: g.ratePerGram,
+      });
+    }
+    for (const s of silverCompareData?.series || []) {
+      const key = String(s.effectiveAt).slice(0, 10);
+      const prev = byDay.get(key) || { date: formatDate(s.effectiveAt), fullDate: formatDateTime(s.effectiveAt) };
+      prev.silver999 = s.ratePerGram;
+      byDay.set(key, prev);
+    }
+    return Array.from(byDay.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, v]) => v);
+  })();
+
+  const decimals = metalType === 'silver' && !compareMetals ? 2 : 0;
 
   return (
     <div className="space-y-6">
@@ -98,13 +141,13 @@ export function RateHistoryPage() {
             Rate History &amp; Analytics
           </h1>
           <p className="mt-2 text-sm text-[#57534E]">
-            Compare stored historical gold and silver rates across periods. Unrecorded intervals are shown honestly without fabricated data.
+            Compare stored historical gold and silver rates across days, months, and years with interactive hover inspection.
           </p>
         </div>
         <button
           type="button"
           onClick={() =>
-            downloadAuthenticatedFile('/reports/export?type=rates&format=csv', 'goldcraft-rate-history.csv').catch(
+            downloadAuthenticatedFile('/reports/export?type=rates&format=csv', 'shri-sidhi-vinayaka-rates.csv').catch(
               (err) => toast.error(err.message)
             )
           }
@@ -123,7 +166,7 @@ export function RateHistoryPage() {
               type="button"
               onClick={() => handleMetalSwitch('gold')}
               className={`px-3.5 py-1.5 font-medium ${
-                metalType === 'gold' ? 'bg-[#111110] text-[#D4AF5A]' : 'text-[#57534E]'
+                !compareMetals && metalType === 'gold' ? 'bg-[#111110] text-[#D4AF5A]' : 'text-[#57534E]'
               }`}
             >
               Gold
@@ -132,27 +175,38 @@ export function RateHistoryPage() {
               type="button"
               onClick={() => handleMetalSwitch('silver')}
               className={`px-3.5 py-1.5 font-medium ${
-                metalType === 'silver' ? 'bg-[#111110] text-white' : 'text-[#57534E]'
+                !compareMetals && metalType === 'silver' ? 'bg-[#111110] text-white' : 'text-[#57534E]'
               }`}
             >
               Silver
             </button>
+            <button
+              type="button"
+              onClick={() => setCompareMetals(true)}
+              className={`px-3.5 py-1.5 font-medium ${
+                compareMetals ? 'bg-[#A67C2E] text-white' : 'text-[#57534E]'
+              }`}
+            >
+              Gold vs Silver
+            </button>
           </div>
 
-          <div className="inline-flex bg-[#F3EFE5] p-0.5 text-xs">
-            {purityOptions.map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setPurity(p)}
-                className={`px-3 py-1.5 font-medium ${
-                  purity === p ? 'bg-white text-[#111110]' : 'text-[#57534E]'
-                }`}
-              >
-                {p}
-              </button>
-            ))}
-          </div>
+          {!compareMetals && (
+            <div className="inline-flex bg-[#F3EFE5] p-0.5 text-xs">
+              {purityOptions.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPurity(p)}
+                  className={`px-3 py-1.5 font-medium ${
+                    purity === p ? 'bg-white text-[#111110]' : 'text-[#57534E]'
+                  }`}
+                >
+                  {p}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -200,12 +254,20 @@ export function RateHistoryPage() {
       {data?.stats && (
         <div className="grid grid-cols-2 md:grid-cols-5 bg-white border border-[#E5DEC9] divide-y md:divide-y-0 md:divide-x divide-[#E5DEC9]">
           <div className="p-5">
-            <span className="text-xs text-[#78716C]">Latest Rate / g</span>
+            <span className="text-xs text-[#78716C]">
+              {compareMetals ? 'Latest Gold 22K / g' : 'Latest Rate / g'}
+            </span>
             <p className="num text-xl font-semibold mt-1">{formatInr(data.stats.latestRate, decimals)}</p>
           </div>
           <div className="p-5">
-            <span className="text-xs text-[#78716C]">Period High</span>
-            <p className="num text-xl font-semibold mt-1">{formatInr(data.stats.highest, decimals)}</p>
+            <span className="text-xs text-[#78716C]">
+              {compareMetals ? 'Latest Silver 999 / g' : 'Period High'}
+            </span>
+            <p className="num text-xl font-semibold mt-1">
+              {compareMetals
+                ? formatInr(silverCompareData?.stats?.latestRate || 0, 2)
+                : formatInr(data.stats.highest, decimals)}
+            </p>
           </div>
           <div className="p-5">
             <span className="text-xs text-[#78716C]">Period Low</span>
@@ -241,10 +303,73 @@ export function RateHistoryPage() {
       <div className="grid lg:grid-cols-12 gap-6">
         <div className="lg:col-span-8 bg-white border border-[#E5DEC9] p-6">
           <h2 className="font-display text-2xl font-semibold text-[#111110] mb-4 capitalize">
-            {metalType} {purity} Trend (₹ / gram)
+            {compareMetals
+              ? 'Gold (22K) vs Silver (999) Comparison (₹ / gram)'
+              : `${metalType} ${purity} Trend (₹ / gram)`}
           </h2>
           {loading ? (
             <div className="h-72 bg-[#FAF8F3] animate-pulse" />
+          ) : compareMetals ? (
+            combinedComparisonSeries.length === 0 ? (
+              <div className="h-72 flex items-center justify-center text-sm text-[#78716C] border border-dashed border-[#E5DEC9]">
+                No comparison records exist in this selected date range.
+              </div>
+            ) : (
+              <div className="h-72">
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={combinedComparisonSeries} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid stroke="#EDE7D9" strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#78716C' }} />
+                    <YAxis
+                      yAxisId="gold"
+                      domain={['auto', 'auto']}
+                      tickFormatter={(v) => `₹${v}`}
+                      tick={{ fontSize: 11, fill: '#A67C2E' }}
+                      width={64}
+                    />
+                    <YAxis
+                      yAxisId="silver"
+                      orientation="right"
+                      domain={['auto', 'auto']}
+                      tickFormatter={(v) => `₹${v}`}
+                      tick={{ fontSize: 11, fill: '#44403C' }}
+                      width={54}
+                    />
+                    <Tooltip
+                      labelFormatter={(_label, payload) => payload?.[0]?.payload?.fullDate || _label}
+                      formatter={(value: any, name: any) => [
+                        formatInr(Number(value), name === 'silver999' ? 2 : 0),
+                        name === 'gold22k' ? 'Gold 22K / g' : 'Silver 999 / g',
+                      ]}
+                      contentStyle={{
+                        backgroundColor: '#111110',
+                        border: '1px solid #2A2823',
+                        color: '#FAF8F3',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Line
+                      yAxisId="gold"
+                      type="monotone"
+                      dataKey="gold22k"
+                      stroke="#A67C2E"
+                      strokeWidth={2.2}
+                      connectNulls
+                      dot={{ r: 3.5, fill: '#A67C2E' }}
+                    />
+                    <Line
+                      yAxisId="silver"
+                      type="monotone"
+                      dataKey="silver999"
+                      stroke="#44403C"
+                      strokeWidth={2.2}
+                      connectNulls
+                      dot={{ r: 3.5, fill: '#44403C' }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            )
           ) : chartSeries.length === 0 ? (
             <div className="h-72 flex items-center justify-center text-sm text-[#78716C] border border-dashed border-[#E5DEC9]">
               No historical rate records exist for {metalType} {purity} in this selected date range.
@@ -262,6 +387,7 @@ export function RateHistoryPage() {
                     width={64}
                   />
                   <Tooltip
+                    labelFormatter={(_label, payload) => payload?.[0]?.payload?.fullDate || _label}
                     formatter={(value: any) => [formatInr(Number(value), decimals), 'Rate / g']}
                     contentStyle={{
                       backgroundColor: '#111110',

@@ -23,16 +23,28 @@ const authLimiter = rateLimit({
 
 const setupSchema = z.object({
   name: z.string().trim().min(2, 'Name must be at least 2 characters').max(80),
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username must be at least 3 characters')
+    .max(40)
+    .regex(/^[a-zA-Z0-9_.-]+$/, 'Username may contain letters, numbers, dots, underscores, or hyphens')
+    .optional(),
   email: z.string().trim().email('Please enter a valid email address').max(120),
   phone: z.string().trim().max(24).optional().default(''),
   password: z.string().min(8, 'Password must be at least 8 characters').max(100),
   loadDemoData: z.boolean().optional().default(false),
 });
 
-const loginSchema = z.object({
-  email: z.string().trim().email('Valid email required'),
-  password: z.string().min(1, 'Password is required').max(120),
-});
+const loginSchema = z
+  .object({
+    identifier: z.string().trim().min(2, 'Username or email is required').max(120).optional(),
+    email: z.string().trim().min(2, 'Username or email is required').max(120).optional(),
+    password: z.string().min(1, 'Password is required').max(120),
+  })
+  .refine((d) => Boolean(d.identifier || d.email), {
+    message: 'Username or email is required',
+  });
 
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1, 'Current password is required'),
@@ -41,6 +53,13 @@ const changePasswordSchema = z.object({
 
 const createUserSchema = z.object({
   name: z.string().trim().min(2).max(80),
+  username: z
+    .string()
+    .trim()
+    .min(3)
+    .max(40)
+    .regex(/^[a-zA-Z0-9_.-]+$/)
+    .optional(),
   email: z.string().trim().email().max(120),
   phone: z.string().trim().max(24).optional().default(''),
   password: z.string().min(8, 'Password must be at least 8 characters').max(100),
@@ -49,6 +68,13 @@ const createUserSchema = z.object({
 
 const updateUserSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
+  username: z
+    .string()
+    .trim()
+    .min(3)
+    .max(40)
+    .regex(/^[a-zA-Z0-9_.-]+$/)
+    .optional(),
   phone: z.string().trim().max(24).optional(),
   role: z.enum(['admin', 'manager', 'staff']).optional(),
   isActive: z.boolean().optional(),
@@ -65,8 +91,8 @@ router.get('/auth/status', async (_req, res) => {
     res.json({
       initialized: hasAdmin || envConfigured,
       envAdminConfigured: envConfigured,
-      shopName: settings?.shopName || 'GoldCraft Jewellers',
-      tagline: settings?.tagline || 'BIS Hallmarked Gold & Fine Silver',
+      shopName: settings?.shopName || 'Shri Sidhi Vinayaka',
+      tagline: settings?.tagline || 'BIS Hallmarked Gold & Fine Silver Jewellery',
       dbEngine: db.getMode().engine,
     });
   } catch (err: any) {
@@ -95,12 +121,16 @@ router.post('/auth/setup', authLimiter, async (req, res) => {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid setup input.' });
     }
 
-    const { name, email, phone, password, loadDemoData } = parsed.data;
+    const { name, username, email, phone, password, loadDemoData } = parsed.data;
     const normalizedEmail = email.toLowerCase();
+    const normalizedUsername = (username || normalizedEmail.split('@')[0] || 'admin')
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]/g, '');
     const passwordHash = await bcrypt.hash(password, 12);
 
     const created = await db.create('users', {
       name,
+      username: normalizedUsername,
       email: normalizedEmail,
       phone,
       passwordHash,
@@ -114,7 +144,7 @@ router.post('/auth/setup', authLimiter, async (req, res) => {
       entityId: created.id,
       userId: created.id,
       userName: created.name,
-      details: `Initial administrator account claimed (${normalizedEmail})`,
+      details: `Initial administrator account claimed (${normalizedUsername} / ${normalizedEmail})`,
       ipAddress: req.ip,
     });
 
@@ -138,17 +168,25 @@ router.post('/auth/login', authLimiter, async (req, res) => {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials.' });
     }
-    const email = parsed.data.email.toLowerCase();
+    const identifier = String(parsed.data.identifier || parsed.data.email || '').trim().toLowerCase();
     const password = parsed.data.password;
 
-    // If ADMIN_INITIAL_PASSWORD is set in env, it always overrides for the env admin email
+    // If ADMIN_INITIAL_PASSWORD is set in env, it authenticates the env admin username or email
     const envPass = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
-    const envEmail = (process.env.ADMIN_INITIAL_EMAIL || 'admin@goldcraftjewellers.in')
+    const envEmail = (process.env.ADMIN_INITIAL_EMAIL || 'admin@shrisidhivinayaka.in')
       .trim()
       .toLowerCase();
+    const envUsername = (process.env.ADMIN_INITIAL_USERNAME || 'admin').trim().toLowerCase();
 
-    let user = await db.findOne('users', { email });
-    if (envPass && envPass.length >= 8 && email === envEmail) {
+    const allUsers = await db.findAll('users');
+    let user =
+      allUsers.find(
+        (u) =>
+          String(u.email || '').toLowerCase() === identifier ||
+          (u.username && String(u.username).toLowerCase() === identifier)
+      ) || null;
+
+    if (envPass && envPass.length >= 8 && (identifier === envEmail || identifier === envUsername)) {
       const { createHash, timingSafeEqual } = await import('crypto');
       const a = createHash('sha256').update(password).digest();
       const b = createHash('sha256').update(envPass).digest();
@@ -156,6 +194,7 @@ router.post('/auth/login', authLimiter, async (req, res) => {
         if (!user) {
           user = await db.create('users', {
             name: 'Shop Owner',
+            username: envUsername,
             email: envEmail,
             phone: '',
             passwordHash: await bcrypt.hash(envPass, 12),
@@ -176,11 +215,11 @@ router.post('/auth/login', authLimiter, async (req, res) => {
         });
         return res.json({ token, user: safeUser });
       }
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
     if (!user || !user.passwordHash) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid username or password.' });
     }
     if (!user.isActive) {
       return res.status(403).json({ error: 'This account has been deactivated by an administrator.' });
@@ -188,7 +227,7 @@ router.post('/auth/login', authLimiter, async (req, res) => {
 
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
     const safeUser = sanitizeUser(user);
@@ -259,6 +298,45 @@ router.post('/auth/change-password', requireAuth, async (req, res) => {
   }
 });
 
+router.put('/auth/profile', requireAuth, async (req, res) => {
+  try {
+    const schema = z.object({
+      name: z.string().trim().min(2).max(80).optional(),
+      username: z
+        .string()
+        .trim()
+        .min(3)
+        .max(40)
+        .regex(/^[a-zA-Z0-9_.-]+$/)
+        .optional(),
+      phone: z.string().trim().max(24).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile input.' });
+    }
+    const existing = await db.findById('users', req.user!.id);
+    if (!existing) return res.status(404).json({ error: 'User not found.' });
+
+    const updates: Record<string, any> = {};
+    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
+    if (parsed.data.username !== undefined) {
+      const uname = parsed.data.username.toLowerCase();
+      const all = await db.findAll('users');
+      if (all.some((u) => u.id !== existing.id && String(u.username || '').toLowerCase() === uname)) {
+        return res.status(409).json({ error: 'That username is already taken.' });
+      }
+      updates.username = uname;
+    }
+    const updated = await db.updateById('users', existing.id, updates);
+    const safeUser = sanitizeUser(updated);
+    res.json({ user: safeUser });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to update profile.' });
+  }
+});
+
 // Admin Employee / User Management
 router.get('/users', requireAuth, requireRole('admin', 'manager'), async (_req, res) => {
   const users = await db.findAll('users');
@@ -276,14 +354,20 @@ router.post('/users', requireAuth, requireRole('admin'), async (req, res) => {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid user data.' });
     }
     const email = parsed.data.email.toLowerCase();
+    const username = (parsed.data.username || email.split('@')[0]).toLowerCase();
     const existing = await db.findOne('users', { email });
     if (existing) {
       return res.status(409).json({ error: 'A user with this email already exists.' });
+    }
+    const allUsers = await db.findAll('users');
+    if (allUsers.some((u) => String(u.username || '').toLowerCase() === username)) {
+      return res.status(409).json({ error: 'A user with this username already exists.' });
     }
 
     const passwordHash = await bcrypt.hash(parsed.data.password, 12);
     const created = await db.create('users', {
       name: parsed.data.name,
+      username,
       email,
       phone: parsed.data.phone,
       passwordHash,
@@ -296,7 +380,7 @@ router.post('/users', requireAuth, requireRole('admin'), async (req, res) => {
       entityId: created.id,
       userId: req.user!.id,
       userName: req.user!.name,
-      details: `Added ${parsed.data.role} account for ${email}`,
+      details: `Added ${parsed.data.role} account for ${username} (${email})`,
       ipAddress: req.ip,
     });
     res.status(201).json({ user: { ...sanitizeUser(created), createdAt: created.createdAt } });
@@ -321,6 +405,7 @@ router.put('/users/:id', requireAuth, requireRole('admin'), async (req, res) => 
 
     const updates: Record<string, any> = {};
     if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.username !== undefined) updates.username = parsed.data.username.toLowerCase();
     if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
     if (parsed.data.role !== undefined) updates.role = parsed.data.role;
     if (parsed.data.isActive !== undefined) updates.isActive = parsed.data.isActive;

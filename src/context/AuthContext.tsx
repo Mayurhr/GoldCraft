@@ -15,9 +15,10 @@ interface AuthContextValue {
   status: AuthStatusInfo | null;
   loading: boolean;
   refreshStatus: () => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
+  login: (identifier: string, password: string) => Promise<void>;
   setupAdmin: (payload: {
     name: string;
+    username?: string;
     email: string;
     phone: string;
     password: string;
@@ -41,8 +42,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setStatus({
         initialized: true,
         envAdminConfigured: false,
-        shopName: 'GoldCraft Jewellers',
-        tagline: 'BIS Hallmarked Gold & Fine Silver',
+        shopName: 'Shri Sidhi Vinayaka',
+        tagline: 'BIS Hallmarked Gold & Fine Silver Jewellery',
         dbEngine: 'local_fallback',
       });
     }
@@ -56,10 +57,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshStatus().finally(() => setLoading(false));
   }, [refreshStatus]);
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback(async (identifier: string, password: string) => {
     const res = await apiRequest<{ token: string; user: AuthUser }>('/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: { identifier, password },
       skipAuthRedirect: true,
     });
     setAuthToken(res.token);
@@ -69,6 +70,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const setupAdmin = useCallback(
     async (payload: {
       name: string;
+      username?: string;
       email: string;
       phone: string;
       password: string;

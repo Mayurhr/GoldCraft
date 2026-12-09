@@ -30,10 +30,11 @@ import type {
   MetalType,
   PaymentMethod,
   Product,
+  RoundingMode,
   ShopSettings,
   WastageChargeType,
 } from '../types';
-import { formatGrams, formatInr } from '../utils/format';
+import { formatDateTime, formatGrams, formatInr, formatPaymentStatus, formatRoundingMode } from '../utils/format';
 
 interface DraftItem {
   key: string;
@@ -76,10 +77,12 @@ interface ServerCalc {
   billDiscount: number;
   discount: number;
   taxableAmount: number;
+  gstEnabled?: boolean;
   gstPercent: number;
   cgstAmount: number;
   sgstAmount: number;
   taxAmount: number;
+  roundingMode?: RoundingMode;
   roundOff: number;
   grandTotal: number;
   amountPaid: number;
@@ -155,17 +158,21 @@ export function QuickBillingPage() {
   const [custAddress, setCustAddress] = useState('');
   const [smsConsent, setSmsConsent] = useState(true);
   const [whatsappConsent, setWhatsappConsent] = useState(true);
+  const [callConsent, setCallConsent] = useState(true);
 
   // Bill items & payment
   const [items, setItems] = useState<DraftItem[]>([]);
   const [billDiscount, setBillDiscount] = useState('0');
+  const [gstEnabled, setGstEnabled] = useState(true);
   const [gstPercent, setGstPercent] = useState('3');
-  const [roundOffEnabled, setRoundOffEnabled] = useState(true);
+  const [roundingMode, setRoundingMode] = useState<RoundingMode>('nearest_1');
   const [paymentMode, setPaymentMode] = useState<'full' | 'partial' | 'unpaid'>('full');
   const [customPaid, setCustomPaid] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('upi');
+  const [confirmUpiImmediately, setConfirmUpiImmediately] = useState(true);
   const [transactionRef, setTransactionRef] = useState('');
   const [remarks, setRemarks] = useState('');
+  const [sendWhatsappOnFinalize, setSendWhatsappOnFinalize] = useState(false);
 
   // Server calculation & finalize state
   const [serverCalc, setServerCalc] = useState<ServerCalc | null>(null);
@@ -175,9 +182,15 @@ export function QuickBillingPage() {
   // Post-finalize modal
   const [finalized, setFinalized] = useState<{
     bill: Bill;
+    paymentId?: string | null;
+    upiPaymentLink?: string;
+    upiQrDataUrl?: string;
     publicInvoiceUrl: string;
     preparedMessage: string;
+    callSchedule?: { scheduled: boolean; scheduledFor?: string; reason?: string } | null;
   } | null>(null);
+  const [confirmUtr, setConfirmUtr] = useState('');
+  const [confirmingPay, setConfirmingPay] = useState(false);
   const [sendPhone, setSendPhone] = useState('');
   const [sendingChannel, setSendingChannel] = useState<'whatsapp' | 'sms' | null>(null);
   const [sendFeedback, setSendFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
@@ -199,8 +212,13 @@ export function QuickBillingPage() {
         setCategories(catRes.categories || []);
         setProducts(prodRes.products || []);
         setSettings(setRes.settings);
+        setGstEnabled(setRes.settings.defaultGstEnabled ?? true);
         setGstPercent(String(setRes.settings.defaultGstPercent ?? 3));
-        setRoundOffEnabled(Boolean(setRes.settings.roundOffEnabled ?? true));
+        setBillDiscount(String(setRes.settings.defaultDiscount ?? 0));
+        setRoundingMode(
+          setRes.settings.defaultRoundingMode ||
+            (setRes.settings.roundOffEnabled === false ? 'none' : 'nearest_1')
+        );
         setPaymentMethod(setRes.settings.defaultPaymentMethod || 'upi');
         setItems([createEmptyItem('gold', rateRes.all || [], catRes.categories || [], setRes.settings)]);
 
@@ -216,6 +234,7 @@ export function QuickBillingPage() {
               setCustAddress(cRes.customer.address || '');
               setSmsConsent(cRes.customer.smsConsent ?? true);
               setWhatsappConsent(cRes.customer.whatsappConsent ?? true);
+              setCallConsent(cRes.customer.callConsent ?? true);
             }
           } catch {
             // ignore
@@ -258,6 +277,7 @@ export function QuickBillingPage() {
     setCustAddress(c.address || '');
     setSmsConsent(c.smsConsent ?? true);
     setWhatsappConsent(c.whatsappConsent ?? true);
+    setCallConsent(c.callConsent ?? true);
     setPhoneQuery('');
     setSearchResults([]);
   };
@@ -270,6 +290,7 @@ export function QuickBillingPage() {
     setCustAddress('');
     setSmsConsent(true);
     setWhatsappConsent(true);
+    setCallConsent(true);
   };
 
   const findRate = useCallback(
@@ -402,8 +423,9 @@ export function QuickBillingPage() {
           body: {
             items: validPayloadItems,
             billDiscount: Math.max(0, Number(billDiscount) || 0),
-            gstPercent: Math.max(0, Number(gstPercent) || 0),
-            roundOffEnabled,
+            gstEnabled,
+            gstPercent: gstEnabled ? Math.max(0, Number(gstPercent) || 0) : 0,
+            roundingMode,
             amountPaid:
               paymentMode === 'unpaid'
                 ? 0
@@ -422,7 +444,7 @@ export function QuickBillingPage() {
     return () => {
       if (calcTimerRef.current) window.clearTimeout(calcTimerRef.current);
     };
-  }, [canCalculate, validPayloadItems, billDiscount, gstPercent, roundOffEnabled, paymentMode, customPaid]);
+  }, [canCalculate, validPayloadItems, billDiscount, gstEnabled, gstPercent, roundingMode, paymentMode, customPaid]);
 
   const handleFinalize = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -452,9 +474,24 @@ export function QuickBillingPage() {
           ? 0
           : Math.min(serverCalc.grandTotal, Math.max(0, Number(customPaid) || 0));
 
+    const confirmImmediate =
+      paymentMethod === 'qr_code'
+        ? false
+        : paymentMethod === 'upi'
+          ? confirmUpiImmediately
+          : true;
+
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ bill: Bill; publicInvoiceUrl: string }>('/bills', {
+      const res = await apiRequest<{
+        bill: Bill;
+        payment?: { id: string } | null;
+        upiPaymentLink?: string;
+        upiQrDataUrl?: string;
+        publicInvoiceUrl: string;
+        callSchedule?: { scheduled: boolean; scheduledFor?: string; reason?: string } | null;
+        whatsappNotification?: { status: string; errorMessage?: string } | null;
+      }>('/bills', {
         method: 'POST',
         body: {
           customerId: selectedCustomer?.id,
@@ -465,15 +502,20 @@ export function QuickBillingPage() {
             address: custAddress.trim(),
             smsConsent,
             whatsappConsent,
+            callConsent,
+            preferredLanguage: settings?.aiCallLanguage || 'kn-IN',
           },
           items: validPayloadItems,
           billDiscount: Math.max(0, Number(billDiscount) || 0),
-          gstPercent: Math.max(0, Number(gstPercent) || 0),
-          roundOffEnabled,
+          gstEnabled,
+          gstPercent: gstEnabled ? Math.max(0, Number(gstPercent) || 0) : 0,
+          roundingMode,
           amountPaid,
           paymentMethod,
+          confirmPaymentImmediately: confirmImmediate,
           transactionReference: transactionRef.trim(),
           remarks: remarks.trim(),
+          sendWhatsappOnFinalize,
         },
       });
 
@@ -482,11 +524,34 @@ export function QuickBillingPage() {
       );
       setFinalized({
         bill: res.bill,
+        paymentId: res.payment?.id || null,
+        upiPaymentLink: res.upiPaymentLink || '',
+        upiQrDataUrl: res.upiQrDataUrl || '',
         publicInvoiceUrl: detail.publicInvoiceUrl || res.publicInvoiceUrl,
         preparedMessage: detail.preparedMessage,
+        callSchedule: res.callSchedule || null,
       });
+      setConfirmUtr(transactionRef.trim());
       setSendPhone(custPhone.trim());
-      setSendFeedback(null);
+
+      if (res.whatsappNotification) {
+        if (res.whatsappNotification.status === 'sent') {
+          setSendFeedback({
+            kind: 'ok',
+            text: 'WhatsApp digital invoice accepted by provider for delivery.',
+          });
+        } else {
+          setSendFeedback({
+            kind: 'err',
+            text:
+              res.whatsappNotification.errorMessage ||
+              'WhatsApp delivery failed on finalize — see Notifications to retry.',
+          });
+        }
+      } else {
+        setSendFeedback(null);
+      }
+
       toast.success(`Invoice ${res.bill.invoiceNumber} finalized successfully.`);
 
       // Refresh inventory product stock list silently
@@ -499,13 +564,62 @@ export function QuickBillingPage() {
     }
   };
 
+  const handleConfirmQrPayment = async () => {
+    if (!finalized) return;
+    setConfirmingPay(true);
+    try {
+      let updatedBill: Bill;
+      if (finalized.paymentId) {
+        const res = await apiRequest<{ bill: Bill }>(`/payments/${finalized.paymentId}/confirm`, {
+          method: 'POST',
+          body: { transactionReference: confirmUtr.trim() },
+        });
+        updatedBill = res.bill;
+      } else {
+        const res = await apiRequest<{ bill: Bill }>(`/bills/${finalized.bill.id}/payments`, {
+          method: 'POST',
+          body: {
+            amount: finalized.bill.balanceAmount,
+            paymentMethod: finalized.bill.paymentMethod || 'qr_code',
+            transactionReference: confirmUtr.trim(),
+          },
+        });
+        updatedBill = res.bill;
+      }
+      setFinalized({ ...finalized, bill: updatedBill });
+      toast.success('Payment verified and invoice marked Paid.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not confirm payment.');
+    } finally {
+      setConfirmingPay(false);
+    }
+  };
+
+  const handleFailQrPayment = async () => {
+    if (!finalized?.paymentId) return;
+    setConfirmingPay(true);
+    try {
+      const res = await apiRequest<{ bill: Bill }>(`/payments/${finalized.paymentId}/fail`, {
+        method: 'POST',
+        body: { reason: 'QR payment not received / cancelled' },
+      });
+      setFinalized({ ...finalized, bill: res.bill });
+      toast.info('Payment marked Failed. You can collect another payment from All Bills.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not mark payment as failed.');
+    } finally {
+      setConfirmingPay(false);
+    }
+  };
+
   const handleResetForm = () => {
     clearSelectedCustomer();
     setItems([createEmptyItem('gold', rates, categories, settings)]);
-    setBillDiscount('0');
+    setBillDiscount(String(settings?.defaultDiscount ?? 0));
     setCustomPaid('');
     setPaymentMode('full');
     setTransactionRef('');
+    setConfirmUtr('');
     setRemarks('');
     setServerCalc(null);
     setFinalized(null);
@@ -697,6 +811,15 @@ export function QuickBillingPage() {
                   className="accent-[#A67C2E]"
                 />
                 <span>SMS invoice consent</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={callConsent}
+                  onChange={(e) => setCallConsent(e.target.checked)}
+                  className="accent-[#A67C2E]"
+                />
+                <span>Kannada AI follow-up call consent</span>
               </label>
             </div>
           </section>
@@ -1153,42 +1276,60 @@ export function QuickBillingPage() {
             </div>
           )}
 
-          {/* Adjustments */}
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-[#57534E] mb-1">Extra discount (₹)</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={billDiscount}
-                onChange={(e) => setBillDiscount(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm num bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
-              />
+          {/* Adjustments: Manual Discount, GST Toggle & Rate, Rounding Down */}
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-[#57534E] mb-1">Manual discount (₹)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={billDiscount}
+                  onChange={(e) => setBillDiscount(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm num bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[#57534E] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={gstEnabled}
+                      onChange={(e) => setGstEnabled(e.target.checked)}
+                      className="accent-[#A67C2E]"
+                    />
+                    <span>Apply GST (%)</span>
+                  </label>
+                </div>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="28"
+                  disabled={!gstEnabled}
+                  value={gstEnabled ? gstPercent : '0'}
+                  onChange={(e) => setGstPercent(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm num bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E] disabled:opacity-55"
+                />
+              </div>
             </div>
+
             <div>
-              <label className="block text-xs text-[#57534E] mb-1">GST rate (%)</label>
-              <input
-                type="number"
-                step="0.1"
-                min="0"
-                max="28"
-                value={gstPercent}
-                onChange={(e) => setGstPercent(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm num bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
-              />
+              <label className="block text-xs text-[#57534E] mb-1">Automatic rounding</label>
+              <select
+                value={roundingMode}
+                onChange={(e) => setRoundingMode(e.target.value as RoundingMode)}
+                className="w-full px-2.5 py-2 text-xs bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
+              >
+                <option value="none">No rounding (Exact paise)</option>
+                <option value="nearest_1">Nearest ₹1</option>
+                <option value="down_10">Round down to ₹10 (e.g. ₹3,323 → ₹3,320)</option>
+                <option value="down_100">Round down to ₹100 (e.g. ₹3,323 → ₹3,300)</option>
+                <option value="down_1000">Round down to ₹1,000</option>
+              </select>
             </div>
           </div>
-
-          <label className="inline-flex items-center gap-2 text-xs text-[#57534E] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={roundOffEnabled}
-              onChange={(e) => setRoundOffEnabled(e.target.checked)}
-              className="accent-[#A67C2E]"
-            />
-            <span>Round grand total to nearest ₹1</span>
-          </label>
 
           {/* Breakdown Lines */}
           <dl className="space-y-2.5 text-sm pt-3 border-t border-[#E5DEC9]">
@@ -1196,30 +1337,43 @@ export function QuickBillingPage() {
               <dt className="text-[#57534E]">Gross Subtotal</dt>
               <dd className="num text-[#111110]">{formatInr(serverCalc?.subtotal || 0)}</dd>
             </div>
-            <div className="flex justify-between">
-              <dt className="text-[#57534E]">Total Discount</dt>
-              <dd className="num text-[#15803D]">- {formatInr(serverCalc?.discount || 0)}</dd>
-            </div>
+            {(serverCalc?.discount || 0) > 0 && (
+              <div className="flex justify-between">
+                <dt className="text-[#57534E]">Manual Discount</dt>
+                <dd className="num text-[#15803D]">- {formatInr(serverCalc?.discount || 0)}</dd>
+              </div>
+            )}
             <div className="flex justify-between font-medium pt-1 border-t border-[#F0EAE0]">
-              <dt className="text-[#1C1917]">Taxable Amount</dt>
+              <dt className="text-[#1C1917]">Amount Before GST</dt>
               <dd className="num text-[#111110]">{formatInr(serverCalc?.taxableAmount || 0)}</dd>
             </div>
-            <div className="flex justify-between text-xs">
-              <dt className="text-[#78716C]">
-                CGST ({((Number(gstPercent) || 0) / 2).toFixed(2)}%)
-              </dt>
-              <dd className="num text-[#57534E]">{formatInr(serverCalc?.cgstAmount || 0)}</dd>
-            </div>
-            <div className="flex justify-between text-xs">
-              <dt className="text-[#78716C]">
-                SGST ({((Number(gstPercent) || 0) / 2).toFixed(2)}%)
-              </dt>
-              <dd className="num text-[#57534E]">{formatInr(serverCalc?.sgstAmount || 0)}</dd>
-            </div>
+            {gstEnabled ? (
+              <>
+                <div className="flex justify-between text-xs">
+                  <dt className="text-[#78716C]">
+                    CGST ({((Number(gstPercent) || 0) / 2).toFixed(2)}%)
+                  </dt>
+                  <dd className="num text-[#57534E]">{formatInr(serverCalc?.cgstAmount || 0)}</dd>
+                </div>
+                <div className="flex justify-between text-xs">
+                  <dt className="text-[#78716C]">
+                    SGST ({((Number(gstPercent) || 0) / 2).toFixed(2)}%)
+                  </dt>
+                  <dd className="num text-[#57534E]">{formatInr(serverCalc?.sgstAmount || 0)}</dd>
+                </div>
+              </>
+            ) : (
+              <div className="flex justify-between text-xs text-[#78716C]">
+                <dt>GST</dt>
+                <dd>Not applied</dd>
+              </div>
+            )}
             {serverCalc && serverCalc.roundOff !== 0 && (
               <div className="flex justify-between text-xs">
-                <dt className="text-[#78716C]">Round Off</dt>
-                <dd className="num text-[#57534E]">
+                <dt className="text-[#78716C]">
+                  Rounding ({formatRoundingMode(roundingMode)})
+                </dt>
+                <dd className={`num ${serverCalc.roundOff < 0 ? 'text-[#15803D]' : 'text-[#57534E]'}`}>
                   {serverCalc.roundOff > 0 ? '+' : ''}
                   {formatInr(serverCalc.roundOff)}
                 </dd>
@@ -1229,7 +1383,7 @@ export function QuickBillingPage() {
 
           {/* Grand Total Band */}
           <div className="bg-[#111110] text-[#FAF8F3] px-4 py-3.5 flex items-baseline justify-between">
-            <span className="text-xs font-medium text-[#D4AF5A]">Grand Total</span>
+            <span className="text-xs font-medium text-[#D4AF5A]">Final Payable</span>
             <span className="num text-2xl font-semibold">
               {formatInr(serverCalc?.grandTotal || 0)}
             </span>
@@ -1249,7 +1403,7 @@ export function QuickBillingPage() {
                       : 'text-[#57534E] hover:text-[#111110]'
                   }`}
                 >
-                  {mode === 'full' ? 'Full Paid' : mode === 'partial' ? 'Partial' : 'Unpaid'}
+                  {mode === 'full' ? 'Full Bill' : mode === 'partial' ? 'Partial' : 'Unpaid'}
                 </button>
               ))}
             </div>
@@ -1257,7 +1411,7 @@ export function QuickBillingPage() {
             {paymentMode === 'partial' && (
               <div>
                 <label className="block text-xs font-medium text-[#1C1917] mb-1">
-                  Amount received now (₹)
+                  Amount to collect now (₹)
                 </label>
                 <input
                   type="number"
@@ -1280,8 +1434,9 @@ export function QuickBillingPage() {
                   onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                   className="w-full px-2.5 py-2 text-xs bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
                 >
-                  <option value="upi">UPI</option>
                   <option value="cash">Cash</option>
+                  <option value="upi">UPI</option>
+                  <option value="qr_code">QR Code (UPI)</option>
                   <option value="card">Card</option>
                   <option value="bank_transfer">Bank Transfer</option>
                 </select>
@@ -1298,6 +1453,24 @@ export function QuickBillingPage() {
               </div>
             </div>
 
+            {paymentMethod === 'qr_code' && paymentMode !== 'unpaid' && (
+              <div className="px-3 py-2 text-[11.5px] bg-[#FEFCE8] border border-[#FDE047] text-[#854D0E]">
+                A shop UPI QR code will be generated on finalize. Status remains <strong>Pending Verification</strong> until you confirm receipt.
+              </div>
+            )}
+
+            {paymentMethod === 'upi' && paymentMode !== 'unpaid' && (
+              <label className="inline-flex items-center gap-2 text-xs text-[#57534E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmUpiImmediately}
+                  onChange={(e) => setConfirmUpiImmediately(e.target.checked)}
+                  className="accent-[#A67C2E]"
+                />
+                <span>UPI payment already received &amp; verified</span>
+              </label>
+            )}
+
             <div>
               <label className="block text-xs text-[#57534E] mb-1">Invoice remarks</label>
               <textarea
@@ -1309,10 +1482,21 @@ export function QuickBillingPage() {
               />
             </div>
 
+            <label className="inline-flex items-center gap-2 text-xs text-[#111110] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sendWhatsappOnFinalize}
+                onChange={(e) => setSendWhatsappOnFinalize(e.target.checked)}
+                className="accent-[#15803D]"
+              />
+              <span>Send digital invoice on WhatsApp upon finalize</span>
+            </label>
+
             {serverCalc && (
               <div className="flex justify-between text-xs pt-2 border-t border-[#F0EAE0]">
                 <span className="text-[#15803D] font-medium">
-                  Paid: <span className="num">{formatInr(serverCalc.amountPaid)}</span>
+                  {paymentMethod === 'qr_code' && paymentMode !== 'unpaid' ? 'To Verify:' : 'Paid:'}{' '}
+                  <span className="num">{formatInr(serverCalc.amountPaid)}</span>
                 </span>
                 <span
                   className={`font-medium ${
@@ -1335,13 +1519,13 @@ export function QuickBillingPage() {
         </aside>
       </div>
 
-      {/* Post-Finalize Invoice Success & E-Bill Dispatch Modal */}
+      {/* Post-Finalize Invoice Success & E-Bill / QR Payment Modal */}
       <Modal
         open={Boolean(finalized)}
         onClose={handleResetForm}
         title={finalized ? `Invoice ${finalized.bill.invoiceNumber} Finalized` : 'Invoice Finalized'}
         subtitle="Immutable snapshot saved · Metal rates locked as of purchase date"
-        maxWidth="max-w-xl"
+        maxWidth="max-w-2xl"
       >
         {finalized && (
           <div className="space-y-5">
@@ -1355,7 +1539,10 @@ export function QuickBillingPage() {
                 </p>
               </div>
               <div className="text-right text-xs">
-                <p className="text-[#15803D] font-medium inline-flex items-center gap-1">
+                <p className={formatPaymentStatus(finalized.bill.paymentStatus).className}>
+                  {formatPaymentStatus(finalized.bill.paymentStatus).label}
+                </p>
+                <p className="text-[#15803D] font-medium inline-flex items-center gap-1 mt-0.5">
                   <Check className="w-3.5 h-3.5" />
                   Paid: <span className="num">{formatInr(finalized.bill.amountPaid)}</span>
                 </p>
@@ -1366,6 +1553,70 @@ export function QuickBillingPage() {
                 )}
               </div>
             </div>
+
+            {/* UPI QR Payment Verification Panel */}
+            {finalized.bill.balanceAmount > 0 && finalized.upiQrDataUrl && (
+              <div className="bg-white border border-[#E5DEC9] p-4 flex flex-col sm:flex-row items-center gap-5">
+                <img
+                  src={finalized.upiQrDataUrl}
+                  alt="UPI Payment QR Code"
+                  className="w-36 h-36 border border-[#E5DEC9] bg-white p-1.5 shrink-0"
+                />
+                <div className="flex-1 space-y-2.5 text-xs">
+                  <div>
+                    <p className="font-semibold text-[#111110]">
+                      Scan QR to Pay {formatInr(finalized.bill.balanceAmount)}
+                    </p>
+                    <p className="text-[#57534E] mt-0.5">
+                      Displaying this QR code never auto-marks the invoice as Paid. Confirm only after verifying receipt in your UPI app.
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={confirmUtr}
+                      onChange={(e) => setConfirmUtr(e.target.value)}
+                      placeholder="Optional UTR / Reference number"
+                      className="flex-1 px-2.5 py-1.5 bg-[#FAF8F3] border border-[#E5DEC9]"
+                    />
+                    <button
+                      type="button"
+                      disabled={confirmingPay}
+                      onClick={handleConfirmQrPayment}
+                      className="px-3.5 py-1.5 font-medium bg-[#15803D] text-white hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {confirmingPay ? 'Confirming…' : 'Confirm Payment Received'}
+                    </button>
+                    {finalized.paymentId && (
+                      <button
+                        type="button"
+                        disabled={confirmingPay}
+                        onClick={handleFailQrPayment}
+                        className="px-3 py-1.5 font-medium border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEF2F2] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Payment Failed
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {finalized.bill.balanceAmount > 0 && !finalized.upiQrDataUrl && finalized.bill.paymentMethod === 'qr_code' && (
+              <div className="px-3.5 py-2.5 text-xs bg-[#FEFCE8] border border-[#FDE047] text-[#854D0E]">
+                Configure your shop UPI ID in <strong>Admin Settings → Shop &amp; UPI</strong> to display dynamic payment QR codes.
+              </div>
+            )}
+
+            {finalized.callSchedule?.scheduled && finalized.callSchedule.scheduledFor && (
+              <div className="px-3.5 py-2.5 text-xs bg-[#FAF8F3] border border-[#E5DEC9] text-[#57534E]">
+                Kannada AI follow-up call scheduled for{' '}
+                <strong className="text-[#111110]">
+                  {formatDateTime(finalized.callSchedule.scheduledFor)}
+                </strong>
+                . Manage in Notifications &amp; Activity.
+              </div>
+            )}
 
             <div className="flex flex-wrap gap-2">
               <button

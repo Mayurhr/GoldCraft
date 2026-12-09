@@ -272,8 +272,9 @@ export function RatesPage() {
           </h1>
           <p className="mt-2 text-sm text-[#57534E]">
             {externalConfigured
-              ? 'External rate provider configured · Manual overrides also preserve full history.'
-              : 'External live rate API not configured — displaying manually entered shop rates only.'}
+              ? 'External rate API connected · Manual shop overrides also preserve full history.'
+              : 'External live rate API not configured — showing manual shop rates (marked Manual fallback).'}
+            {gold[0]?.effectiveAt ? ` · Last updated ${formatDateTime(gold[0].effectiveAt)}` : ''}
           </p>
         </div>
 

@@ -1,6 +1,7 @@
 export type MakingChargeType = 'per_gram' | 'percentage' | 'fixed';
 export type WastageChargeType = 'percentage' | 'weight';
 export type MetalType = 'gold' | 'silver';
+export type RoundingMode = 'none' | 'nearest_1' | 'down_10' | 'down_100' | 'down_1000';
 
 export interface BillItemInput {
   productId?: string | null;
@@ -60,11 +61,13 @@ export interface CalculatedBillSummary {
   billDiscount: number;
   discount: number;
   taxableAmount: number;
+  gstEnabled: boolean;
   gstPercent: number;
   cgstAmount: number;
   sgstAmount: number;
   taxAmount: number;
   rawTotal: number;
+  roundingMode: RoundingMode;
   roundOff: number;
   grandTotal: number;
   amountPaid: number;
@@ -72,17 +75,11 @@ export interface CalculatedBillSummary {
   paymentStatus: 'paid' | 'partially_paid' | 'unpaid';
 }
 
-/**
- * Decimal-safe rounding to 2 decimals (INR paise precision) using scaled integer rounding.
- */
 export function roundMoney(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-/**
- * Decimal-safe rounding to 3 decimals (milligram weight precision).
- */
 export function roundWeight(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 1000) / 1000;
@@ -99,12 +96,18 @@ function fromPaise(paise: number): number {
 export function calculateBillServerSide(params: {
   items: BillItemInput[];
   billDiscount?: number;
+  gstEnabled?: boolean;
   gstPercent: number;
-  roundOffEnabled: boolean;
+  roundingMode?: RoundingMode;
+  roundOffEnabled?: boolean;
   amountPaid?: number;
 }): CalculatedBillSummary {
-  const gstPercent = Math.max(0, Math.min(28, Number(params.gstPercent) || 0));
+  const gstEnabled = params.gstEnabled !== false;
+  const gstPercent = gstEnabled ? Math.max(0, Math.min(28, Number(params.gstPercent) || 0)) : 0;
   const billDiscountInput = Math.max(0, roundMoney(Number(params.billDiscount) || 0));
+
+  const roundingMode: RoundingMode =
+    params.roundingMode || (params.roundOffEnabled === false ? 'none' : 'nearest_1');
 
   let subtotalPaise = 0;
   let itemDiscountPaise = 0;
@@ -116,7 +119,6 @@ export function calculateBillServerSide(params: {
     const netMetalWeight = roundWeight(Math.max(0, grossWeight - stoneWeight));
     const ratePerGram = Math.max(0, roundMoney(Number(item.ratePerGram) || 0));
 
-    // Calculate per-unit or total weight value (grossWeight represents total line weight)
     const metalValue = roundMoney(netMetalWeight * ratePerGram);
 
     const makingInput = Math.max(0, Number(item.makingChargeInput) || 0);
@@ -134,7 +136,6 @@ export function calculateBillServerSide(params: {
     if (item.wastageType === 'percentage') {
       wastageCharge = roundMoney((metalValue * wastageInput) / 100);
     } else {
-      // Weight-based wastage: grams * applicable metal rate per gram
       wastageCharge = roundMoney(roundWeight(wastageInput) * ratePerGram);
     }
 
@@ -218,19 +219,23 @@ export function calculateBillServerSide(params: {
     };
   });
 
-  // GST split equally into CGST + SGST (standard intra-state Indian jewellery 3% = 1.5% + 1.5%)
   const cgstPaise = Math.round((taxableAmountPaise * (gstPercent / 2)) / 100);
   const sgstPaise = Math.round((taxableAmountPaise * (gstPercent / 2)) / 100);
   const taxAmountPaise = cgstPaise + sgstPaise;
   const rawTotalPaise = taxableAmountPaise + taxAmountPaise;
 
   let grandTotalPaise = rawTotalPaise;
-  let roundOffPaise = 0;
-  if (params.roundOffEnabled) {
+  if (roundingMode === 'nearest_1') {
     grandTotalPaise = Math.round(rawTotalPaise / 100) * 100;
-    roundOffPaise = grandTotalPaise - rawTotalPaise;
+  } else if (roundingMode === 'down_10') {
+    grandTotalPaise = Math.floor(rawTotalPaise / 1000) * 1000;
+  } else if (roundingMode === 'down_100') {
+    grandTotalPaise = Math.floor(rawTotalPaise / 10000) * 10000;
+  } else if (roundingMode === 'down_1000') {
+    grandTotalPaise = Math.floor(rawTotalPaise / 100000) * 100000;
   }
 
+  const roundOffPaise = grandTotalPaise - rawTotalPaise;
   const paidInputPaise = toPaise(Math.max(0, Number(params.amountPaid) || 0));
   const amountPaidPaise = Math.min(grandTotalPaise, paidInputPaise);
   const balancePaise = Math.max(0, grandTotalPaise - amountPaidPaise);
@@ -249,11 +254,13 @@ export function calculateBillServerSide(params: {
     billDiscount: fromPaise(effectiveBillDiscountPaise),
     discount: fromPaise(itemDiscountPaise + effectiveBillDiscountPaise),
     taxableAmount: fromPaise(taxableAmountPaise),
+    gstEnabled,
     gstPercent,
     cgstAmount: fromPaise(cgstPaise),
     sgstAmount: fromPaise(sgstPaise),
     taxAmount: fromPaise(taxAmountPaise),
     rawTotal: fromPaise(rawTotalPaise),
+    roundingMode,
     roundOff: fromPaise(roundOffPaise),
     grandTotal: fromPaise(grandTotalPaise),
     amountPaid: fromPaise(amountPaidPaise),

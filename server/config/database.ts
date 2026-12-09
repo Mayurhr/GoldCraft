@@ -15,6 +15,7 @@ import {
   NotificationModel,
   PaymentModel,
   ProductModel,
+  ScheduledCallModel,
   ShopSettingsModel,
   UserModel,
 } from '../models/index.ts';
@@ -31,6 +32,7 @@ export type CollectionName =
   | 'billItems'
   | 'payments'
   | 'notifications'
+  | 'scheduledCalls'
   | 'shopSettings'
   | 'expenses'
   | 'auditLogs';
@@ -48,6 +50,7 @@ const MODEL_MAP: Record<CollectionName, mongoose.Model<any>> = {
   billItems: BillItemModel,
   payments: PaymentModel,
   notifications: NotificationModel,
+  scheduledCalls: ScheduledCallModel,
   shopSettings: ShopSettingsModel,
   expenses: ExpenseModel,
   auditLogs: AuditLogModel,
@@ -83,19 +86,20 @@ export const DEFAULT_SILVER_CATEGORIES = [
 
 export const DEFAULT_SHOP_SETTINGS = {
   key: 'primary',
-  shopName: 'GoldCraft Jewellers',
-  tagline: 'BIS Hallmarked Gold & Fine Silver',
-  address: '42 Zaveri Bazaar, Kalbadevi, Mumbai, Maharashtra 400002',
-  phone: '+91 22 2342 8890',
-  secondaryPhone: '+91 98200 11223',
-  email: 'care@goldcraftjewellers.in',
+  shopName: 'Shri Sidhi Vinayaka',
+  tagline: 'BIS Hallmarked Gold & Fine Silver Jewellery',
+  address: 'Main Market Road, Karnataka',
+  phone: '+91 98200 11223',
+  secondaryPhone: '',
+  email: 'care@shrisidhivinayaka.in',
   gstin: '',
-  openingHours: 'Mon – Sun, 10:30 AM – 8:30 PM (Tue Closed)',
+  openingHours: 'Mon – Sun, 10:30 AM – 8:30 PM',
   logoUrl: '',
   thankYouMessage:
-    'Thank you for choosing GoldCraft. We wish you happiness, health, and lasting prosperity.',
-  invoicePrefix: 'GC',
+    'Thank you for choosing Shri Sidhi Vinayaka. We wish you happiness, health, and lasting prosperity.',
+  invoicePrefix: 'SSV',
   nextInvoiceSequence: 1001,
+  defaultGstEnabled: true,
   defaultGstPercent: 3,
   defaultGoldMakingType: 'percentage',
   defaultGoldMakingValue: 10,
@@ -103,12 +107,28 @@ export const DEFAULT_SHOP_SETTINGS = {
   defaultSilverMakingValue: 15,
   defaultWastageType: 'percentage',
   defaultWastageValue: 0,
+  defaultDiscount: 0,
+  defaultRoundingMode: 'down_10',
   roundOffEnabled: true,
   defaultPaymentMethod: 'upi',
+  upiId: '',
+  upiPayeeName: 'Shri Sidhi Vinayaka',
+  metalRateProvider: 'manual',
+  metalRateApiEndpoint: '',
+  whatsappProvider: 'meta_cloud',
   congratulationsTemplate:
-    'Dear {customerName},\n\nThank you for choosing {shopName}!\n\nCongratulations on your beautiful new {metalSummary} purchase.\n\nWe wish you happiness and prosperity.\n\nYour digital purchase invoice is ready.\n\nInvoice Number: {invoiceNumber}\nTotal Amount: {grandTotal}\nView your invoice: {invoiceLink}\n\nThank you for shopping with us!',
-  smsSenderId: 'GLDCRF',
-  whatsappTemplateName: 'goldcraft_invoice_receipt',
+    'Dear {customer_name}, thank you for purchasing from {shop_name}! Your bill amount is ₹{bill_amount}. Please find your invoice here: {invoice_link}. We appreciate your visit. Visit us again!',
+  smsSenderId: 'SSVJWL',
+  whatsappTemplateName: 'ssv_invoice_receipt',
+  aiCallEnabled: false,
+  aiCallDelayMinutes: 15,
+  aiCallLanguage: 'kn-IN',
+  aiCallVoiceName: 'Kore',
+  aiCallScript:
+    'ನಮಸ್ಕಾರ! ಶ್ರೀ ಸಿದ್ಧಿ ವಿನಾಯಕ ಜ್ಯುವೆಲ್ಲರ್ಸ್‌ನಿಂದ ಮಾತನಾಡುತ್ತಿದ್ದೇವೆ. ನಮ್ಮ ಅಂಗಡಿಯಲ್ಲಿ ಚಿನ್ನಾಭರಣ ಖರೀದಿಸಿದ್ದಕ್ಕಾಗಿ ನಿಮಗೆ ಹೃತ್ಪೂರ್ವಕ ಧನ್ಯವಾದಗಳು. ನೀವು ಖರೀದಿಸಿದ ಆಭರಣ ನಿಮಗೆ ಇಷ್ಟವಾಗುತ್ತದೆ ಎಂದು ಭಾವಿಸುತ್ತೇವೆ. ಮತ್ತೊಮ್ಮೆ ನಮ್ಮ ಅಂಗಡಿಗೆ ಭೇಟಿ ನೀಡಿ. ಧನ್ಯವಾದಗಳು! ಶುಭ ದಿನ.',
+  aiCallWindowStartHour: 9,
+  aiCallWindowEndHour: 20,
+  notifyOnPurchase: true,
 };
 
 function emptyStore(): StoreShape {
@@ -123,6 +143,7 @@ function emptyStore(): StoreShape {
     billItems: [],
     payments: [],
     notifications: [],
+    scheduledCalls: [],
     shopSettings: [],
     expenses: [],
     auditLogs: [],
@@ -318,7 +339,7 @@ class GoldCraftDatabase {
 
   async getSettings(): Promise<any> {
     const existing = await this.findOne('shopSettings', { key: 'primary' });
-    if (existing) return existing;
+    if (existing) return { ...DEFAULT_SHOP_SETTINGS, ...existing };
     return this.create('shopSettings', { ...DEFAULT_SHOP_SETTINGS });
   }
 
@@ -331,12 +352,12 @@ class GoldCraftDatabase {
         { new: false, upsert: true }
       ).lean();
       const seq = (updated as any)?.nextInvoiceSequence || 1001;
-      const prefix = (updated as any)?.invoicePrefix || 'GC';
+      const prefix = (updated as any)?.invoicePrefix || 'SSV';
       return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
     }
     const settings = await this.getSettings();
     const seq = Number(settings.nextInvoiceSequence) || 1001;
-    const prefix = String(settings.invoicePrefix || 'GC').toUpperCase();
+    const prefix = String(settings.invoicePrefix || 'SSV').toUpperCase();
     await this.updateById('shopSettings', settings.id, { nextInvoiceSequence: seq + 1 });
     return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
   }
@@ -366,10 +387,18 @@ class GoldCraftDatabase {
   }
 
   private async ensureBootstrapDefaults() {
-    // 1. Ensure primary ShopSettings exist
-    const settingsCount = await this.count('shopSettings');
-    if (settingsCount === 0) {
+    // 1. Ensure primary ShopSettings exist (and upgrade untouched Turn-1 default name to Shri Sidhi Vinayaka)
+    const existingSettings = await this.findOne('shopSettings', { key: 'primary' });
+    if (!existingSettings) {
       await this.create('shopSettings', { ...DEFAULT_SHOP_SETTINGS });
+    } else if (existingSettings.shopName === 'GoldCraft Jewellers') {
+      await this.updateById('shopSettings', existingSettings.id, {
+        shopName: DEFAULT_SHOP_SETTINGS.shopName,
+        upiPayeeName: DEFAULT_SHOP_SETTINGS.upiPayeeName,
+        invoicePrefix: existingSettings.invoicePrefix === 'GC' ? 'SSV' : existingSettings.invoicePrefix,
+        thankYouMessage: DEFAULT_SHOP_SETTINGS.thankYouMessage,
+        aiCallScript: existingSettings.aiCallScript || DEFAULT_SHOP_SETTINGS.aiCallScript,
+      });
     }
 
     // 2. Ensure default Gold & Silver categories exist
@@ -385,15 +414,19 @@ class GoldCraftDatabase {
 
     // 3. If env ADMIN_INITIAL_PASSWORD is set, ensure an admin user exists & syncs
     const envPass = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
-    const envEmail = (process.env.ADMIN_INITIAL_EMAIL || 'admin@goldcraftjewellers.in')
+    const envEmail = (process.env.ADMIN_INITIAL_EMAIL || 'admin@shrisidhivinayaka.in')
       .trim()
       .toLowerCase();
+    const envUsername = (process.env.ADMIN_INITIAL_USERNAME || 'admin').trim().toLowerCase();
     if (envPass && envPass.length >= 8) {
-      const existingAdmin = await this.findOne('users', { email: envEmail });
+      const existingAdmin =
+        (await this.findOne('users', { email: envEmail })) ||
+        (await this.findOne('users', { username: envUsername }));
       const passwordHash = await bcrypt.hash(envPass, 12);
       if (!existingAdmin) {
         await this.create('users', {
           name: 'Shop Owner',
+          username: envUsername,
           email: envEmail,
           phone: '+91 98200 11223',
           passwordHash,
@@ -412,6 +445,7 @@ class GoldCraftDatabase {
       'bills',
       'payments',
       'expenses',
+      'scheduledCalls',
     ];
     let removed = 0;
     const demoBillIds = new Set<string>();
@@ -852,16 +886,18 @@ class GoldCraftDatabase {
       const pre = calculateBillServerSide({
         items: spec.items,
         billDiscount: 0,
+        gstEnabled: settings.defaultGstEnabled ?? true,
         gstPercent: settings.defaultGstPercent ?? 3,
-        roundOffEnabled: settings.roundOffEnabled ?? true,
+        roundingMode: (settings.defaultRoundingMode as any) ?? 'down_10',
         amountPaid: 0,
       });
       const paid = Math.round(pre.grandTotal * spec.paidRatio);
       const calc = calculateBillServerSide({
         items: spec.items,
         billDiscount: 0,
+        gstEnabled: settings.defaultGstEnabled ?? true,
         gstPercent: settings.defaultGstPercent ?? 3,
-        roundOffEnabled: settings.roundOffEnabled ?? true,
+        roundingMode: (settings.defaultRoundingMode as any) ?? 'down_10',
         amountPaid: paid,
       });
       const invoiceNumber = await this.allocateInvoiceNumber();
@@ -880,10 +916,12 @@ class GoldCraftDatabase {
         subtotal: calc.subtotal,
         discount: calc.discount,
         taxableAmount: calc.taxableAmount,
+        gstEnabled: calc.gstEnabled,
         gstPercent: calc.gstPercent,
         cgstAmount: calc.cgstAmount,
         sgstAmount: calc.sgstAmount,
         taxAmount: calc.taxAmount,
+        roundingMode: calc.roundingMode,
         roundOff: calc.roundOff,
         grandTotal: calc.grandTotal,
         amountPaid: calc.amountPaid,
@@ -903,10 +941,13 @@ class GoldCraftDatabase {
           openingHours: settings.openingHours,
           logoUrl: settings.logoUrl,
           thankYouMessage: settings.thankYouMessage,
+          upiId: settings.upiId || '',
+          upiPayeeName: settings.upiPayeeName || settings.shopName,
         },
         billingRulesSnapshot: {
-          gstPercent: settings.defaultGstPercent,
-          roundOffEnabled: settings.roundOffEnabled,
+          gstEnabled: calc.gstEnabled,
+          gstPercent: calc.gstPercent,
+          roundingMode: calc.roundingMode,
         },
         createdBy: actor.id,
         createdByName: actor.name,
@@ -929,11 +970,14 @@ class GoldCraftDatabase {
           amount: calc.amountPaid,
           paymentType: calc.balanceAmount === 0 ? 'full' : 'partial',
           paymentMethod: spec.paymentMethod,
+          status: 'confirmed',
           transactionReference: `DEMO-TXN-${invoiceNumber.slice(-4)}`,
           notes: 'Initial bill payment (Demo)',
           paymentDate: billDate,
           receivedBy: actor.id,
           receivedByName: actor.name,
+          confirmedBy: actor.name,
+          confirmedAt: billDate,
           isDemo: true,
         });
       }

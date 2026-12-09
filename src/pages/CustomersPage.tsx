@@ -4,9 +4,10 @@ import { Download, Edit3, Eye, Plus, Receipt, Search } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { useToast } from '../context/ToastContext';
 import { apiRequest, downloadAuthenticatedFile } from '../services/api';
-import type { Bill, Customer, PaymentRecord } from '../types';
+import type { Bill, Customer, NotificationRecord, PaymentRecord, ScheduledCallRecord } from '../types';
 import {
   formatDate,
+  formatDateTime,
   formatInr,
   formatPaymentMethod,
   formatPaymentStatus,
@@ -16,6 +17,8 @@ interface CustomerProfile {
   customer: Customer;
   bills: Bill[];
   payments: PaymentRecord[];
+  notifications?: NotificationRecord[];
+  scheduledCalls?: ScheduledCallRecord[];
 }
 
 export function CustomersPage() {
@@ -37,6 +40,7 @@ export function CustomersPage() {
   const [notes, setNotes] = useState('');
   const [smsConsent, setSmsConsent] = useState(true);
   const [whatsappConsent, setWhatsappConsent] = useState(true);
+  const [callConsent, setCallConsent] = useState(true);
   const [saving, setSaving] = useState(false);
 
   // Profile modal
@@ -85,6 +89,7 @@ export function CustomersPage() {
     setNotes('');
     setSmsConsent(true);
     setWhatsappConsent(true);
+    setCallConsent(true);
     setFormOpen(true);
   }, []);
 
@@ -97,6 +102,7 @@ export function CustomersPage() {
     setNotes(c.notes || '');
     setSmsConsent(c.smsConsent ?? true);
     setWhatsappConsent(c.whatsappConsent ?? true);
+    setCallConsent(c.callConsent ?? true);
     setFormOpen(true);
   };
 
@@ -116,7 +122,7 @@ export function CustomersPage() {
     e.preventDefault();
     setSaving(true);
     try {
-      const body = { name, phone, email, address, notes, smsConsent, whatsappConsent };
+      const body = { name, phone, email, address, notes, smsConsent, whatsappConsent, callConsent };
       if (editing) {
         await apiRequest(`/customers/${editing.id}`, { method: 'PUT', body });
         toast.success('Customer updated.');
@@ -232,7 +238,11 @@ export function CustomersPage() {
                     {formatInr(c.outstandingBalance || 0)}
                   </td>
                   <td className="py-3 px-4 text-xs text-[#57534E] whitespace-nowrap">
-                    {[c.whatsappConsent && 'WhatsApp', c.smsConsent && 'SMS']
+                    {[
+                      c.whatsappConsent && 'WhatsApp',
+                      c.smsConsent && 'SMS',
+                      c.callConsent !== false && 'AI Call',
+                    ]
                       .filter(Boolean)
                       .join(' · ') || 'Opted out'}
                   </td>
@@ -329,7 +339,7 @@ export function CustomersPage() {
               className="w-full px-3 py-2 text-sm bg-[#FAF8F3] border border-[#E5DEC9] focus:outline-none focus:border-[#A67C2E]"
             />
           </div>
-          <div className="flex flex-wrap gap-6 pt-1 text-xs text-[#57534E]">
+          <div className="flex flex-wrap gap-5 pt-1 text-xs text-[#57534E]">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -337,7 +347,7 @@ export function CustomersPage() {
                 onChange={(e) => setWhatsappConsent(e.target.checked)}
                 className="accent-[#A67C2E]"
               />
-              <span>Consents to WhatsApp e-bills</span>
+              <span>WhatsApp e-bills</span>
             </label>
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
@@ -346,7 +356,16 @@ export function CustomersPage() {
                 onChange={(e) => setSmsConsent(e.target.checked)}
                 className="accent-[#A67C2E]"
               />
-              <span>Consents to SMS invoices</span>
+              <span>SMS invoices</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={callConsent}
+                onChange={(e) => setCallConsent(e.target.checked)}
+                className="accent-[#A67C2E]"
+              />
+              <span>Kannada AI follow-up calls</span>
             </label>
           </div>
           <div className="flex justify-end gap-3 pt-4 border-t border-[#E5DEC9]">
@@ -510,6 +529,67 @@ export function CustomersPage() {
                         {p.transactionReference ? ` (${p.transactionReference})` : ''}
                       </span>
                       <span className="num font-medium text-[#15803D]">{formatInr(p.amount)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(profile.notifications?.length || 0) > 0 && (
+              <div>
+                <h3 className="text-sm font-semibold text-[#111110] mb-2">
+                  WhatsApp &amp; Message History ({profile.notifications?.length || 0})
+                </h3>
+                <div className="border border-[#E5DEC9] divide-y divide-[#F0EAE0] text-xs">
+                  {profile.notifications!.map((n) => (
+                    <div key={n.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <span>
+                        <strong className="uppercase">{n.channel}</strong> ·{' '}
+                        <span className="num">{n.invoiceNumber}</span> · {formatDateTime(n.sentAt || n.createdAt)}
+                      </span>
+                      <span
+                        className={
+                          n.status === 'sent' || n.status === 'delivered' || n.status === 'read'
+                            ? 'text-[#15803D] font-medium capitalize'
+                            : n.status === 'failed'
+                              ? 'text-[#B91C1C] font-medium capitalize'
+                              : 'text-[#B45309] font-medium capitalize'
+                        }
+                      >
+                        {n.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(profile.scheduledCalls?.length || 0) > 0 && (
+              <div>
+                <h3 className="text-sm font-semibold text-[#111110] mb-2">
+                  Kannada AI Follow-up Calls ({profile.scheduledCalls?.length || 0})
+                </h3>
+                <div className="border border-[#E5DEC9] divide-y divide-[#F0EAE0] text-xs">
+                  {profile.scheduledCalls!.map((c) => (
+                    <div key={c.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <span className="num font-medium">{c.invoiceNumber}</span> · Scheduled{' '}
+                        {formatDateTime(c.scheduledFor)}
+                        {c.errorMessage && (
+                          <span className="block text-[11px] text-[#991B1B]">{c.errorMessage}</span>
+                        )}
+                      </div>
+                      <span
+                        className={
+                          c.status === 'completed'
+                            ? 'text-[#15803D] font-medium capitalize'
+                            : c.status === 'failed' || c.status === 'no_answer'
+                              ? 'text-[#B91C1C] font-medium capitalize'
+                              : 'text-[#B45309] font-medium capitalize'
+                        }
+                      >
+                        {c.status.replace('_', ' ')}
+                      </span>
                     </div>
                   ))}
                 </div>

@@ -10,12 +10,14 @@ import { sanitizeRequestBody } from './server/middleware/auth.ts';
 import authRoutes from './server/routes/authRoutes.ts';
 import billingRoutes from './server/routes/billingRoutes.ts';
 import coreRoutes from './server/routes/coreRoutes.ts';
+import { startBackgroundCallWorker } from './server/services/schedulerService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
   await db.init();
+  startBackgroundCallWorker();
 
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
@@ -58,10 +60,11 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   app.use(sanitizeRequestBody);
 
-  // Safe local uploads serving (only strict image files inside /uploads/)
+  // Safe local uploads serving (images + generated TTS WAV files inside /uploads/)
   const uploadsDir = path.resolve(__dirname, 'uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
+  const ttsDir = path.resolve(uploadsDir, 'tts');
+  if (!fs.existsSync(ttsDir)) {
+    fs.mkdirSync(ttsDir, { recursive: true });
   }
   app.use(
     '/uploads',

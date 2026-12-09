@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import net from 'net';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
@@ -6,11 +7,20 @@ import { db } from '../config/database.ts';
 import { isJwtSecretConfigured, requireAuth, requireRole } from '../middleware/auth.ts';
 import { calculateBillServerSide, roundMoney, roundWeight } from '../services/calculationService.ts';
 import {
+  buildUpiIntentUri,
   dispatchSmsMessage,
   dispatchWhatsAppMessage,
+  generateUpiQrDataUrl,
   getIntegrationStatuses,
 } from '../services/integrationService.ts';
 import { generateInvoicePdfBuffer, generateSalesReportPdfBuffer } from '../services/pdfService.ts';
+import {
+  executeScheduledCall,
+  getPublicBaseUrl,
+  scheduleFollowUpCallForBill,
+  syncVoiceNotificationStatus,
+} from '../services/schedulerService.ts';
+import { escapeXml, synthesizeVoiceWav } from '../services/voiceCallService.ts';
 import { computeProductStatus } from './coreRoutes.ts';
 
 const router = Router();
@@ -36,6 +46,33 @@ const safeImageUrl = z
     'Invalid image URL scheme'
   );
 
+function isSafeHttpsUrl(val: string): boolean {
+  if (!val) return true;
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase();
+    if (h === 'localhost' || h === '0.0.0.0' || h.endsWith('.local') || h.endsWith('.internal')) {
+      return false;
+    }
+    if (net.isIP(h) === 4) {
+      const p = h.split('.').map(Number);
+      if (
+        p[0] === 10 ||
+        p[0] === 127 ||
+        (p[0] === 169 && p[1] === 254) ||
+        (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+        (p[0] === 192 && p[1] === 168)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const billItemInputSchema = z.object({
   productId: z.string().nullable().optional(),
   isCustom: z.boolean().optional().default(false),
@@ -58,10 +95,15 @@ const billItemInputSchema = z.object({
   remarks: z.string().trim().max(300).optional().default(''),
 });
 
+const roundingModeSchema = z.enum(['none', 'nearest_1', 'down_10', 'down_100', 'down_1000']);
+const paymentMethodSchema = z.enum(['cash', 'upi', 'qr_code', 'card', 'bank_transfer']);
+
 const calculateSchema = z.object({
   items: z.array(billItemInputSchema).min(1),
   billDiscount: z.coerce.number().min(0).optional().default(0),
+  gstEnabled: z.boolean().optional(),
   gstPercent: z.coerce.number().min(0).max(28).optional(),
+  roundingMode: roundingModeSchema.optional(),
   roundOffEnabled: z.boolean().optional(),
   amountPaid: z.coerce.number().min(0).optional().default(0),
 });
@@ -76,17 +118,23 @@ const createBillSchema = z.object({
       address: z.string().trim().max(300).optional().default(''),
       smsConsent: z.boolean().optional().default(true),
       whatsappConsent: z.boolean().optional().default(true),
+      callConsent: z.boolean().optional().default(true),
+      preferredLanguage: z.string().trim().max(16).optional().default('kn-IN'),
     })
     .optional(),
   items: z.array(billItemInputSchema).min(1, 'Add at least one jewellery item to the bill'),
   billDiscount: z.coerce.number().min(0).optional().default(0),
+  gstEnabled: z.boolean().optional(),
   gstPercent: z.coerce.number().min(0).max(28).optional(),
+  roundingMode: roundingModeSchema.optional(),
   roundOffEnabled: z.boolean().optional(),
   amountPaid: z.coerce.number().min(0).default(0),
-  paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer']).default('cash'),
+  paymentMethod: paymentMethodSchema.default('cash'),
+  confirmPaymentImmediately: z.boolean().optional(),
   transactionReference: z.string().trim().max(100).optional().default(''),
   remarks: z.string().trim().max(500).optional().default(''),
   billDate: z.string().optional(),
+  sendWhatsappOnFinalize: z.boolean().optional().default(false),
 });
 
 function buildInvoiceUrl(req: any, token: string): string {
@@ -99,26 +147,44 @@ function buildInvoiceUrl(req: any, token: string): string {
   return `${proto}://${host}/invoice/${token}`;
 }
 
-function formatCongratsMessage(template: string, params: {
-  customerName: string;
-  shopName: string;
-  metalSummary: string;
-  invoiceNumber: string;
-  grandTotal: string;
-  invoiceLink: string;
-}): string {
+function buildPublicPdfUrl(req: any, token: string): string {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/$/, '');
+  if (configured && configured.startsWith('http')) {
+    return `${configured}/api/v1/public/invoices/${token}/pdf`;
+  }
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  return `${proto}://${host}/api/v1/public/invoices/${token}/pdf`;
+}
+
+function formatCongratsMessage(
+  template: string,
+  params: {
+    customerName: string;
+    shopName: string;
+    metalSummary: string;
+    invoiceNumber: string;
+    grandTotalNumber: string;
+    grandTotalFormatted: string;
+    invoiceLink: string;
+  }
+): string {
   return template
+    .replaceAll('{customer_name}', params.customerName)
     .replaceAll('{customerName}', params.customerName)
+    .replaceAll('{shop_name}', params.shopName)
     .replaceAll('{shopName}', params.shopName)
     .replaceAll('{metalSummary}', params.metalSummary)
+    .replaceAll('{invoice_number}', params.invoiceNumber)
     .replaceAll('{invoiceNumber}', params.invoiceNumber)
-    .replaceAll('{grandTotal}', params.grandTotal)
+    .replaceAll('{bill_amount}', params.grandTotalNumber)
+    .replaceAll('{grandTotal}', params.grandTotalFormatted)
+    .replaceAll('{invoice_link}', params.invoiceLink)
     .replaceAll('{invoiceLink}', params.invoiceLink);
 }
 
 function escapeCsvCell(val: unknown): string {
   let str = String(val ?? '');
-  // Guard against spreadsheet formula injection
   if (/^[=+\-@\t\r]/.test(str)) {
     str = `'${str}`;
   }
@@ -143,8 +209,13 @@ router.post('/bills/calculate', requireAuth, async (req, res) => {
   const summary = calculateBillServerSide({
     items: parsed.data.items,
     billDiscount: parsed.data.billDiscount,
+    gstEnabled: parsed.data.gstEnabled ?? settings.defaultGstEnabled ?? true,
     gstPercent: parsed.data.gstPercent ?? settings.defaultGstPercent ?? 3,
-    roundOffEnabled: parsed.data.roundOffEnabled ?? settings.roundOffEnabled ?? true,
+    roundingMode:
+      parsed.data.roundingMode ??
+      (settings.defaultRoundingMode as any) ??
+      (parsed.data.roundOffEnabled === false ? 'none' : 'nearest_1'),
+    roundOffEnabled: parsed.data.roundOffEnabled,
     amountPaid: parsed.data.amountPaid,
   });
   res.json({ calculation: summary });
@@ -182,6 +253,8 @@ router.post('/bills', requireAuth, async (req, res) => {
           notes: '',
           smsConsent: d.customer.smsConsent ?? true,
           whatsappConsent: d.customer.whatsappConsent ?? true,
+          callConsent: d.customer.callConsent ?? true,
+          preferredLanguage: d.customer.preferredLanguage || 'kn-IN',
           isDemo: false,
         });
       }
@@ -211,17 +284,31 @@ router.post('/bills', requireAuth, async (req, res) => {
       }
     }
 
-    // 3. Recompute ALL totals authoritatively on the backend (never trust frontend totals)
+    // 3. Recompute ALL totals authoritatively on the backend
     const settings = await db.getSettings();
+    const gstEnabled = d.gstEnabled ?? settings.defaultGstEnabled ?? true;
     const gstPercent = d.gstPercent ?? settings.defaultGstPercent ?? 3;
-    const roundOffEnabled = d.roundOffEnabled ?? settings.roundOffEnabled ?? true;
+    const roundingMode =
+      d.roundingMode ??
+      (settings.defaultRoundingMode as any) ??
+      (d.roundOffEnabled === false ? 'none' : 'nearest_1');
+
+    // Never auto-confirm QR Code payments unless explicit confirmPaymentImmediately=true
+    const isPendingQrFlow =
+      (d.paymentMethod === 'qr_code' || (d.paymentMethod === 'upi' && d.confirmPaymentImmediately === false)) &&
+      d.confirmPaymentImmediately !== true;
+
+    const intendedAmount = roundMoney(Number(d.amountPaid || 0));
+    const confirmedPaidAtCreation = isPendingQrFlow ? 0 : intendedAmount;
 
     const calc = calculateBillServerSide({
       items: d.items,
       billDiscount: d.billDiscount,
+      gstEnabled,
       gstPercent,
-      roundOffEnabled,
-      amountPaid: d.amountPaid,
+      roundingMode,
+      roundOffEnabled: d.roundOffEnabled,
+      amountPaid: confirmedPaidAtCreation,
     });
 
     const invoiceNumber = await db.allocateInvoiceNumber();
@@ -230,6 +317,19 @@ router.post('/bills', requireAuth, async (req, res) => {
     const billDate = Number.isNaN(billDateObj.getTime())
       ? new Date().toISOString()
       : billDateObj.toISOString();
+
+    const qrPayAmount = intendedAmount > 0 ? Math.min(intendedAmount, calc.grandTotal) : calc.grandTotal;
+    const upiPaymentLink =
+      settings.upiId && (d.paymentMethod === 'qr_code' || d.paymentMethod === 'upi')
+        ? buildUpiIntentUri({
+            upiId: settings.upiId,
+            payeeName: settings.upiPayeeName || settings.shopName || 'Shri Sidhi Vinayaka',
+            amount: qrPayAmount,
+            invoiceNumber,
+          })
+        : '';
+
+    const finalPaymentStatus = isPendingQrFlow ? 'pending' : calc.paymentStatus;
 
     const bill = await db.create('bills', {
       invoiceNumber,
@@ -245,16 +345,19 @@ router.post('/bills', requireAuth, async (req, res) => {
       subtotal: calc.subtotal,
       discount: calc.discount,
       taxableAmount: calc.taxableAmount,
+      gstEnabled: calc.gstEnabled,
       gstPercent: calc.gstPercent,
       cgstAmount: calc.cgstAmount,
       sgstAmount: calc.sgstAmount,
       taxAmount: calc.taxAmount,
+      roundingMode: calc.roundingMode,
       roundOff: calc.roundOff,
       grandTotal: calc.grandTotal,
       amountPaid: calc.amountPaid,
       balanceAmount: calc.balanceAmount,
       paymentMethod: d.paymentMethod,
-      paymentStatus: calc.paymentStatus,
+      paymentStatus: finalPaymentStatus,
+      upiPaymentLink,
       status: 'finalized',
       remarks: d.remarks || '',
       shopDetailsSnapshot: {
@@ -268,10 +371,13 @@ router.post('/bills', requireAuth, async (req, res) => {
         openingHours: settings.openingHours,
         logoUrl: settings.logoUrl,
         thankYouMessage: settings.thankYouMessage,
+        upiId: settings.upiId || '',
+        upiPayeeName: settings.upiPayeeName || settings.shopName,
       },
       billingRulesSnapshot: {
+        gstEnabled: calc.gstEnabled,
         gstPercent: calc.gstPercent,
-        roundOffEnabled,
+        roundingMode: calc.roundingMode,
       },
       createdBy: req.user!.id,
       createdByName: req.user!.name,
@@ -311,9 +417,29 @@ router.post('/bills', requireAuth, async (req, res) => {
       });
     }
 
-    // 5. Record initial payment entry if paid > 0
+    // 5. Record payment entry (pending for unverified QR / confirmed when explicitly received)
     let payment: any = null;
-    if (calc.amountPaid > 0) {
+    if (isPendingQrFlow && qrPayAmount > 0) {
+      payment = await db.create('payments', {
+        billId: bill.id,
+        invoiceNumber,
+        customerId: customer.id,
+        customerName: customer.name,
+        amount: qrPayAmount,
+        paymentType: qrPayAmount >= calc.grandTotal ? 'full' : 'partial',
+        paymentMethod: d.paymentMethod,
+        status: 'pending',
+        transactionReference: d.transactionReference || '',
+        upiUri: upiPaymentLink,
+        notes: 'Awaiting QR / UPI payment confirmation',
+        paymentDate: billDate,
+        receivedBy: req.user!.id,
+        receivedByName: req.user!.name,
+        confirmedBy: '',
+        confirmedAt: null,
+        isDemo: false,
+      });
+    } else if (calc.amountPaid > 0) {
       payment = await db.create('payments', {
         billId: bill.id,
         invoiceNumber,
@@ -322,12 +448,73 @@ router.post('/bills', requireAuth, async (req, res) => {
         amount: calc.amountPaid,
         paymentType: calc.balanceAmount === 0 ? 'full' : 'partial',
         paymentMethod: d.paymentMethod,
+        status: 'confirmed',
         transactionReference: d.transactionReference || '',
-        notes: 'Payment received at billing',
+        upiUri: upiPaymentLink,
+        notes: 'Payment confirmed at billing',
         paymentDate: billDate,
         receivedBy: req.user!.id,
         receivedByName: req.user!.name,
+        confirmedBy: req.user!.name,
+        confirmedAt: billDate,
         isDemo: false,
+      });
+    }
+
+    const upiQrDataUrl = upiPaymentLink ? await generateUpiQrDataUrl(upiPaymentLink) : '';
+    const publicInvoiceUrl = buildInvoiceUrl(req, publicToken);
+
+    // 6. Schedule post-purchase Kannada AI follow-up call if enabled & consented
+    const callScheduleResult = await scheduleFollowUpCallForBill({
+      bill,
+      customer,
+      items: createdItems,
+      createdBy: req.user!.name,
+    });
+
+    // 7. Optional automatic WhatsApp dispatch upon billing (strictly honest provider status)
+    let whatsappNotification: any = null;
+    if (d.sendWhatsappOnFinalize && customer.whatsappConsent !== false) {
+      const metals = Array.from(new Set(createdItems.map((i) => i.metalType)));
+      const metalSummary =
+        metals.length === 2 ? 'gold and silver' : metals[0] === 'silver' ? 'silver' : 'gold';
+      const jewellerySummary = createdItems
+        .map((i) => `${i.itemName} (${i.metalType} ${i.purity}, ${Number(i.netMetalWeight).toFixed(2)}g)`)
+        .join(', ');
+      const messageBody = formatCongratsMessage(settings.congratulationsTemplate || '', {
+        customerName: customer.name,
+        shopName: settings.shopName || 'Shri Sidhi Vinayaka',
+        metalSummary,
+        invoiceNumber,
+        grandTotalNumber: Number(calc.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
+        grandTotalFormatted: `₹${Number(calc.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
+        invoiceLink: publicInvoiceUrl,
+      });
+      const dispatch = await dispatchWhatsAppMessage({
+        phone: customer.phone,
+        body: messageBody,
+        provider: settings.whatsappProvider || 'meta_cloud',
+        pdfUrl: buildPublicPdfUrl(req, publicToken),
+        invoiceNumber,
+      });
+      whatsappNotification = await db.create('notifications', {
+        customerId: customer.id,
+        customerName: customer.name,
+        billId: bill.id,
+        invoiceNumber,
+        jewellerySummary,
+        billAmount: calc.grandTotal,
+        channel: 'whatsapp',
+        phone: customer.phone,
+        messageType: 'ebill',
+        messageBody,
+        status: dispatch.ok ? 'sent' : 'failed',
+        providerName: dispatch.providerName,
+        providerMessageId: dispatch.providerMessageId || '',
+        errorMessage: dispatch.error || '',
+        sentAt: dispatch.ok ? new Date().toISOString() : null,
+        retryCount: 0,
+        createdBy: req.user!.name,
       });
     }
 
@@ -337,7 +524,7 @@ router.post('/bills', requireAuth, async (req, res) => {
       entityId: bill.id,
       userId: req.user!.id,
       userName: req.user!.name,
-      details: `Finalized ${invoiceNumber} for ${customer.name} — Total ₹${calc.grandTotal} (${calc.paymentStatus})`,
+      details: `Finalized ${invoiceNumber} for ${customer.name} — Total ₹${calc.grandTotal} (${finalPaymentStatus})`,
       ipAddress: req.ip,
     });
 
@@ -345,7 +532,11 @@ router.post('/bills', requireAuth, async (req, res) => {
       bill,
       items: createdItems,
       payment,
-      publicInvoiceUrl: buildInvoiceUrl(req, publicToken),
+      upiPaymentLink,
+      upiQrDataUrl,
+      publicInvoiceUrl,
+      callSchedule: callScheduleResult,
+      whatsappNotification,
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to finalize bill.' });
@@ -361,12 +552,13 @@ router.get('/bills', requireAuth, async (req, res) => {
   if (endDate && !Number.isNaN(endDate.getTime())) endDate.setHours(23, 59, 59, 999);
 
   const [bills, allItems] = await Promise.all([db.findAll('bills'), db.findAll('billItems')]);
-  const itemCountMap = new Map<string, { count: number; metals: Set<string>; netGrams: number }>();
+  const itemCountMap = new Map<string, { count: number; metals: Set<string>; netGrams: number; summary: string[] }>();
   for (const it of allItems) {
-    const prev = itemCountMap.get(it.billId) || { count: 0, metals: new Set(), netGrams: 0 };
+    const prev = itemCountMap.get(it.billId) || { count: 0, metals: new Set(), netGrams: 0, summary: [] };
     prev.count += 1;
     prev.metals.add(it.metalType);
     prev.netGrams += Number(it.netMetalWeight || 0);
+    prev.summary.push(`${it.itemName}`);
     itemCountMap.set(it.billId, prev);
   }
 
@@ -377,6 +569,7 @@ router.get('/bills', requireAuth, async (req, res) => {
       itemCount: meta?.count || 0,
       metals: meta ? Array.from(meta.metals) : [],
       totalNetWeight: roundWeight(meta?.netGrams || 0),
+      itemsSummary: meta ? meta.summary.join(', ') : '',
     };
   });
 
@@ -404,10 +597,11 @@ router.get('/bills', requireAuth, async (req, res) => {
 router.get('/bills/:id', requireAuth, async (req, res) => {
   const bill = await db.findById('bills', String(req.params.id));
   if (!bill) return res.status(404).json({ error: 'Invoice not found.' });
-  const [items, payments, notifications, settings] = await Promise.all([
+  const [items, payments, notifications, scheduledCalls, settings] = await Promise.all([
     db.findWhere('billItems', { billId: bill.id }),
     db.findWhere('payments', { billId: bill.id }),
     db.findWhere('notifications', { billId: bill.id }),
+    db.findWhere('scheduledCalls', { billId: bill.id }),
     db.getSettings(),
   ]);
   payments.sort((a, b) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime());
@@ -419,14 +613,61 @@ router.get('/bills/:id', requireAuth, async (req, res) => {
   const publicInvoiceUrl = buildInvoiceUrl(req, bill.publicToken);
   const preparedMessage = formatCongratsMessage(settings.congratulationsTemplate || '', {
     customerName: bill.customerSnapshot?.name || 'Customer',
-    shopName: bill.shopDetailsSnapshot?.shopName || settings.shopName || 'GoldCraft',
+    shopName: bill.shopDetailsSnapshot?.shopName || settings.shopName || 'Shri Sidhi Vinayaka',
     metalSummary,
     invoiceNumber: bill.invoiceNumber,
-    grandTotal: `₹${Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
+    grandTotalNumber: Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
+    grandTotalFormatted: `₹${Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
     invoiceLink: publicInvoiceUrl,
   });
 
-  res.json({ bill, items, payments, notifications, publicInvoiceUrl, preparedMessage });
+  const qrAmount = Number(bill.balanceAmount) > 0 ? Number(bill.balanceAmount) : Number(bill.grandTotal);
+  const upiPaymentLink =
+    bill.upiPaymentLink ||
+    (settings.upiId
+      ? buildUpiIntentUri({
+          upiId: settings.upiId,
+          payeeName: settings.upiPayeeName || settings.shopName || 'Shri Sidhi Vinayaka',
+          amount: qrAmount,
+          invoiceNumber: bill.invoiceNumber,
+        })
+      : '');
+  const upiQrDataUrl = upiPaymentLink ? await generateUpiQrDataUrl(upiPaymentLink) : '';
+
+  res.json({
+    bill,
+    items,
+    payments,
+    notifications,
+    scheduledCall: scheduledCalls[0] || null,
+    publicInvoiceUrl,
+    preparedMessage,
+    upiPaymentLink,
+    upiQrDataUrl,
+  });
+});
+
+router.get('/bills/:id/upi-qr', requireAuth, async (req, res) => {
+  const bill = await db.findById('bills', String(req.params.id));
+  if (!bill) return res.status(404).json({ error: 'Invoice not found.' });
+  const settings = await db.getSettings();
+  if (!settings.upiId) {
+    return res.status(400).json({
+      error: 'Shop UPI ID is not configured. Please enter your UPI ID in Admin Settings → Shop & UPI.',
+    });
+  }
+  const amount = Math.max(
+    0.01,
+    Number(req.query.amount) || Number(bill.balanceAmount) || Number(bill.grandTotal)
+  );
+  const upiUri = buildUpiIntentUri({
+    upiId: settings.upiId,
+    payeeName: settings.upiPayeeName || settings.shopName || 'Shri Sidhi Vinayaka',
+    amount,
+    invoiceNumber: bill.invoiceNumber,
+  });
+  const qrDataUrl = await generateUpiQrDataUrl(upiUri);
+  res.json({ upiUri, qrDataUrl, amount, payeeName: settings.upiPayeeName || settings.shopName });
 });
 
 router.get('/bills/:id/pdf', requireAuth, async (req, res) => {
@@ -446,11 +687,12 @@ router.get('/bills/:id/pdf', requireAuth, async (req, res) => {
 router.post('/bills/:id/payments', requireAuth, async (req, res) => {
   const schema = z.object({
     amount: z.coerce.number().positive('Payment amount must be greater than zero'),
-    paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer']),
+    paymentMethod: paymentMethodSchema,
     paymentType: z.enum(['full', 'partial', 'advance']).optional(),
     transactionReference: z.string().trim().max(100).optional().default(''),
     notes: z.string().trim().max(240).optional().default(''),
     paymentDate: z.string().optional(),
+    awaitConfirmation: z.boolean().optional().default(false),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -471,11 +713,51 @@ router.post('/bills/:id/payments', requireAuth, async (req, res) => {
     return res.status(400).json({ error: `Amount exceeds remaining balance of ₹${remaining}.` });
   }
 
+  const dt = parsed.data.paymentDate ? new Date(parsed.data.paymentDate) : new Date();
+  const isoDate = Number.isNaN(dt.getTime()) ? new Date().toISOString() : dt.toISOString();
+  const settings = await db.getSettings();
+
+  if (parsed.data.awaitConfirmation || (parsed.data.paymentMethod === 'qr_code' && !parsed.data.transactionReference)) {
+    const upiUri = settings.upiId
+      ? buildUpiIntentUri({
+          upiId: settings.upiId,
+          payeeName: settings.upiPayeeName || settings.shopName || 'Shri Sidhi Vinayaka',
+          amount,
+          invoiceNumber: bill.invoiceNumber,
+        })
+      : '';
+    const qrDataUrl = upiUri ? await generateUpiQrDataUrl(upiUri) : '';
+    const pendingPayment = await db.create('payments', {
+      billId: bill.id,
+      invoiceNumber: bill.invoiceNumber,
+      customerId: bill.customerId,
+      customerName: bill.customerSnapshot?.name || 'Customer',
+      amount,
+      paymentType: parsed.data.paymentType || (amount >= remaining ? 'full' : 'partial'),
+      paymentMethod: parsed.data.paymentMethod,
+      status: 'pending',
+      transactionReference: parsed.data.transactionReference,
+      upiUri,
+      notes: parsed.data.notes || 'Awaiting QR / UPI verification',
+      paymentDate: isoDate,
+      receivedBy: req.user!.id,
+      receivedByName: req.user!.name,
+      confirmedBy: '',
+      confirmedAt: null,
+      isDemo: false,
+    });
+    const updatedBill = await db.updateById('bills', bill.id, {
+      paymentMethod: parsed.data.paymentMethod,
+      paymentStatus: Number(bill.amountPaid) > 0 ? 'partially_paid' : 'pending',
+      upiPaymentLink: upiUri || bill.upiPaymentLink || '',
+    });
+    return res.status(201).json({ payment: pendingPayment, bill: updatedBill, upiUri, qrDataUrl });
+  }
+
   const newPaid = roundMoney(Number(bill.amountPaid) + amount);
   const newBalance = roundMoney(Math.max(0, Number(bill.grandTotal) - newPaid));
   const paymentStatus = newBalance === 0 ? 'paid' : newPaid > 0 ? 'partially_paid' : 'unpaid';
 
-  const dt = parsed.data.paymentDate ? new Date(parsed.data.paymentDate) : new Date();
   const payment = await db.create('payments', {
     billId: bill.id,
     invoiceNumber: bill.invoiceNumber,
@@ -484,11 +766,14 @@ router.post('/bills/:id/payments', requireAuth, async (req, res) => {
     amount,
     paymentType: parsed.data.paymentType || (newBalance === 0 ? 'full' : 'partial'),
     paymentMethod: parsed.data.paymentMethod,
+    status: 'confirmed',
     transactionReference: parsed.data.transactionReference,
     notes: parsed.data.notes,
-    paymentDate: Number.isNaN(dt.getTime()) ? new Date().toISOString() : dt.toISOString(),
+    paymentDate: isoDate,
     receivedBy: req.user!.id,
     receivedByName: req.user!.name,
+    confirmedBy: req.user!.name,
+    confirmedAt: isoDate,
     isDemo: false,
   });
 
@@ -504,11 +789,133 @@ router.post('/bills/:id/payments', requireAuth, async (req, res) => {
     entityId: payment.id,
     userId: req.user!.id,
     userName: req.user!.name,
-    details: `Recorded ₹${amount} via ${parsed.data.paymentMethod} for ${bill.invoiceNumber}`,
+    details: `Confirmed ₹${amount} via ${parsed.data.paymentMethod} for ${bill.invoiceNumber}`,
     ipAddress: req.ip,
   });
 
   res.status(201).json({ payment, bill: updatedBill });
+});
+
+// Explicit Admin confirmation of pending UPI / QR payment
+router.post('/payments/:paymentId/confirm', requireAuth, async (req, res) => {
+  const schema = z.object({
+    transactionReference: z.string().trim().max(100).optional().default(''),
+    notes: z.string().trim().max(240).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid confirmation input.' });
+  }
+  const payment = await db.findById('payments', String(req.params.paymentId));
+  if (!payment) return res.status(404).json({ error: 'Payment record not found.' });
+  if (payment.status === 'confirmed') {
+    return res.status(400).json({ error: 'This payment is already confirmed.' });
+  }
+
+  const bill = await db.findById('bills', payment.billId);
+  if (!bill) return res.status(404).json({ error: 'Associated invoice not found.' });
+
+  const nowIso = new Date().toISOString();
+  const updatedPayment = await db.updateById('payments', payment.id, {
+    status: 'confirmed',
+    transactionReference: parsed.data.transactionReference || payment.transactionReference || '',
+    notes: parsed.data.notes ?? 'Confirmed by staff after verifying receipt',
+    confirmedBy: req.user!.name,
+    confirmedAt: nowIso,
+    paymentDate: nowIso,
+  });
+
+  const newPaid = roundMoney(Math.min(Number(bill.grandTotal), Number(bill.amountPaid || 0) + Number(payment.amount)));
+  const newBalance = roundMoney(Math.max(0, Number(bill.grandTotal) - newPaid));
+  const paymentStatus = newBalance === 0 ? 'paid' : newPaid > 0 ? 'partially_paid' : 'pending';
+
+  const updatedBill = await db.updateById('bills', bill.id, {
+    amountPaid: newPaid,
+    balanceAmount: newBalance,
+    paymentStatus,
+  });
+
+  await db.logAudit({
+    action: 'QR_PAYMENT_CONFIRMED',
+    entityType: 'payment',
+    entityId: payment.id,
+    userId: req.user!.id,
+    userName: req.user!.name,
+    details: `Verified ₹${payment.amount} for ${bill.invoiceNumber} (Ref: ${parsed.data.transactionReference || 'Manual'})`,
+    ipAddress: req.ip,
+  });
+
+  res.json({ payment: updatedPayment, bill: updatedBill });
+});
+
+router.post('/payments/:paymentId/fail', requireAuth, async (req, res) => {
+  const schema = z.object({ reason: z.string().trim().max(240).optional().default('Payment failed or cancelled by payer') });
+  const parsed = schema.safeParse(req.body);
+  const payment = await db.findById('payments', String(req.params.paymentId));
+  if (!payment) return res.status(404).json({ error: 'Payment record not found.' });
+  if (payment.status === 'confirmed') {
+    return res.status(400).json({ error: 'Cannot mark a confirmed payment as failed.' });
+  }
+  const bill = await db.findById('bills', payment.billId);
+
+  const updatedPayment = await db.updateById('payments', payment.id, {
+    status: 'failed',
+    notes: parsed.success ? parsed.data.reason : 'Payment failed',
+  });
+
+  let updatedBill = bill;
+  if (bill) {
+    const nextStatus = Number(bill.amountPaid || 0) > 0 ? 'partially_paid' : 'failed';
+    updatedBill = await db.updateById('bills', bill.id, { paymentStatus: nextStatus });
+  }
+
+  res.json({ payment: updatedPayment, bill: updatedBill });
+});
+
+// Payment Gateway HMAC Webhook (never auto-confirms without verified secret signature)
+router.post('/webhooks/payment', async (req, res) => {
+  const secret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return res.status(503).json({ error: 'Payment webhook secret is not configured.' });
+  }
+  const sigHeader = String(req.headers['x-webhook-signature'] || '');
+  const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(req.body || {})).digest('hex');
+  if (!sigHeader || sigHeader.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sigHeader), Buffer.from(expected))) {
+    return res.status(401).json({ error: 'Invalid webhook signature.' });
+  }
+
+  const { paymentId, status, transactionReference } = req.body || {};
+  const payment = paymentId ? await db.findById('payments', String(paymentId)) : null;
+  if (!payment) return res.status(404).json({ error: 'Payment not found.' });
+
+  const bill = await db.findById('bills', payment.billId);
+  if (!bill) return res.status(404).json({ error: 'Invoice not found.' });
+
+  if (status === 'paid' || status === 'captured' || status === 'confirmed') {
+    if (payment.status !== 'confirmed') {
+      const nowIso = new Date().toISOString();
+      await db.updateById('payments', payment.id, {
+        status: 'confirmed',
+        transactionReference: String(transactionReference || payment.transactionReference || ''),
+        confirmedBy: 'Payment Gateway Webhook',
+        confirmedAt: nowIso,
+      });
+      const newPaid = roundMoney(Math.min(Number(bill.grandTotal), Number(bill.amountPaid || 0) + Number(payment.amount)));
+      const newBalance = roundMoney(Math.max(0, Number(bill.grandTotal) - newPaid));
+      await db.updateById('bills', bill.id, {
+        amountPaid: newPaid,
+        balanceAmount: newBalance,
+        paymentStatus: newBalance === 0 ? 'paid' : 'partially_paid',
+      });
+    }
+  } else if (status === 'failed') {
+    await db.updateById('payments', payment.id, { status: 'failed' });
+    await db.updateById('bills', bill.id, {
+      paymentStatus: Number(bill.amountPaid || 0) > 0 ? 'partially_paid' : 'failed',
+    });
+  }
+
+  res.json({ ok: true });
 });
 
 router.post('/bills/:id/cancel', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
@@ -532,6 +939,15 @@ router.post('/bills/:id/cancel', requireAuth, requireRole('admin', 'manager'), a
     cancelledAt: new Date().toISOString(),
     cancelledBy: req.user!.name,
   });
+
+  // Cancel any pending follow-up call on a cancelled invoice
+  const pendingCall = await db.findOne('scheduledCalls', { billId: bill.id });
+  if (pendingCall && pendingCall.status === 'scheduled') {
+    await db.updateById('scheduledCalls', pendingCall.id, {
+      status: 'cancelled',
+      errorMessage: 'Invoice was cancelled.',
+    });
+  }
 
   if (parsed.data.restoreInventory) {
     const items = await db.findWhere('billItems', { billId: bill.id });
@@ -599,7 +1015,6 @@ router.post('/bills/:id/send', requireAuth, async (req, res) => {
     db.getSettings(),
   ]);
 
-  // Respect customer communication consent unless explicitly overridden for a custom number
   const targetPhone = parsed.data.phone || bill.customerSnapshot?.phone || customer?.phone || '';
   if (customer && !parsed.data.overrideConsent) {
     if (parsed.data.channel === 'whatsapp' && customer.whatsappConsent === false) {
@@ -617,22 +1032,31 @@ router.post('/bills/:id/send', requireAuth, async (req, res) => {
   const metals = Array.from(new Set(items.map((i) => i.metalType)));
   const metalSummary =
     metals.length === 2 ? 'gold and silver' : metals[0] === 'silver' ? 'silver' : 'gold';
+  const jewellerySummary = items
+    .map((i) => `${i.itemName} (${i.metalType} ${i.purity}, ${Number(i.netMetalWeight).toFixed(2)}g)`)
+    .join(', ');
   const invoiceLink = buildInvoiceUrl(req, bill.publicToken);
   const messageBody =
     parsed.data.customMessage ||
     formatCongratsMessage(settings.congratulationsTemplate || '', {
       customerName: bill.customerSnapshot?.name || 'Customer',
-      shopName: bill.shopDetailsSnapshot?.shopName || settings.shopName || 'GoldCraft',
+      shopName: bill.shopDetailsSnapshot?.shopName || settings.shopName || 'Shri Sidhi Vinayaka',
       metalSummary,
       invoiceNumber: bill.invoiceNumber,
-      grandTotal: `₹${Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
+      grandTotalNumber: Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
+      grandTotalFormatted: `₹${Number(bill.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
       invoiceLink,
     });
 
-  // Honest provider dispatch — NEVER reports "sent" without real API confirmation!
   const dispatch =
     parsed.data.channel === 'whatsapp'
-      ? await dispatchWhatsAppMessage({ phone: targetPhone, body: messageBody })
+      ? await dispatchWhatsAppMessage({
+          phone: targetPhone,
+          body: messageBody,
+          provider: settings.whatsappProvider || 'meta_cloud',
+          pdfUrl: buildPublicPdfUrl(req, bill.publicToken),
+          invoiceNumber: bill.invoiceNumber,
+        })
       : await dispatchSmsMessage({ phone: targetPhone, body: messageBody });
 
   const notification = await db.create('notifications', {
@@ -640,6 +1064,8 @@ router.post('/bills/:id/send', requireAuth, async (req, res) => {
     customerName: bill.customerSnapshot?.name || 'Customer',
     billId: bill.id,
     invoiceNumber: bill.invoiceNumber,
+    jewellerySummary,
+    billAmount: bill.grandTotal,
     channel: parsed.data.channel,
     phone: targetPhone,
     messageType: parsed.data.messageType,
@@ -661,6 +1087,206 @@ router.post('/bills/:id/send', requireAuth, async (req, res) => {
     });
   }
   res.json({ ok: true, notification, invoiceLink });
+});
+
+// ─── KANNADA AI VOICE CALLS & WEBHOOKS ────────────────────────────────────────
+router.post('/voice-calls/preview', requireAuth, async (req, res) => {
+  const schema = z.object({
+    text: z.string().trim().min(5, 'Enter Kannada or script text to preview').max(1000),
+    language: z.string().trim().max(16).optional().default('kn-IN'),
+    voiceName: z.string().trim().max(40).optional().default('Kore'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid script input.' });
+  }
+  try {
+    const { wavBuffer, model } = await synthesizeVoiceWav({
+      text: parsed.data.text,
+      language: parsed.data.language,
+      voiceName: parsed.data.voiceName,
+    });
+    res.json({
+      audioBase64: wavBuffer.toString('base64'),
+      mimeType: 'audio/wav',
+      model,
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      error: err?.message || 'Unable to synthesize voice preview. Check GEMINI_API_KEY configuration.',
+    });
+  }
+});
+
+router.get('/voice-calls', requireAuth, async (_req, res) => {
+  const calls = await db.findAll('scheduledCalls');
+  calls.sort((a, b) => String(b.scheduledFor || b.createdAt).localeCompare(String(a.scheduledFor || a.createdAt)));
+  res.json({ calls, integrations: getIntegrationStatuses() });
+});
+
+router.post('/voice-calls/:id/trigger', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
+  const result = await executeScheduledCall(String(req.params.id));
+  if (!result.call) return res.status(404).json({ error: result.error || 'Call record not found.' });
+  if (!result.ok) {
+    return res.status(502).json({ error: result.error, call: result.call });
+  }
+  res.json({ ok: true, call: result.call });
+});
+
+router.post('/voice-calls/:id/cancel', requireAuth, async (req, res) => {
+  const id = String(req.params.id);
+  const existing = await db.findById('scheduledCalls', id);
+  if (!existing) return res.status(404).json({ error: 'Call record not found.' });
+  const updated = await db.updateById('scheduledCalls', id, {
+    status: 'cancelled',
+    errorMessage: `Cancelled by ${req.user!.name}`,
+  });
+  await syncVoiceNotificationStatus(existing.billId, 'failed', `Cancelled by ${req.user!.name}`);
+  res.json({ ok: true, call: updated });
+});
+
+router.post('/voice-calls/:id/retry', requireAuth, async (req, res) => {
+  const id = String(req.params.id);
+  const existing = await db.findById('scheduledCalls', id);
+  if (!existing) return res.status(404).json({ error: 'Call record not found.' });
+  const result = await executeScheduledCall(id);
+  if (!result.ok) {
+    return res.status(502).json({ error: result.error, call: result.call });
+  }
+  res.json({ ok: true, call: result.call });
+});
+
+router.get('/webhooks/twilio/twiml/:callId', async (req, res) => {
+  const call = await db.findById('scheduledCalls', String(req.params.callId));
+  res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+  if (!call) {
+    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+  }
+  const baseUrl = getPublicBaseUrl();
+  if (call.audioPath && baseUrl.startsWith('https://')) {
+    const audioUrl = `${baseUrl}${call.audioPath}`;
+    return res.send(
+      `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${escapeXml(audioUrl)}</Play></Response>`
+    );
+  }
+  return res.send(
+    `<?xml version="1.0" encoding="UTF-8"?><Response><Say language="${escapeXml(call.language || 'kn-IN')}">${escapeXml(call.scriptText)}</Say></Response>`
+  );
+});
+
+router.post('/webhooks/twilio/status/:callId', async (req, res) => {
+  const callId = String(req.params.callId);
+  const call = await db.findById('scheduledCalls', callId);
+  if (!call) return res.status(200).send('OK');
+
+  const twilioStatus = String(req.body?.CallStatus || '').toLowerCase();
+  const duration = Number(req.body?.CallDuration || 0);
+  let nextStatus = call.status;
+  let notifStatus: 'sent' | 'delivered' | 'failed' | 'pending' = 'sent';
+
+  if (twilioStatus === 'completed') {
+    nextStatus = 'completed';
+    notifStatus = 'delivered';
+  } else if (twilioStatus === 'no-answer' || twilioStatus === 'busy') {
+    nextStatus = 'no_answer';
+    notifStatus = 'failed';
+  } else if (twilioStatus === 'failed') {
+    nextStatus = 'failed';
+    notifStatus = 'failed';
+  } else if (twilioStatus === 'canceled') {
+    nextStatus = 'cancelled';
+    notifStatus = 'failed';
+  }
+
+  await db.updateById('scheduledCalls', call.id, {
+    status: nextStatus,
+    durationSeconds: duration,
+    completedAt: ['completed', 'no_answer', 'failed', 'cancelled'].includes(nextStatus)
+      ? new Date().toISOString()
+      : call.completedAt,
+    errorMessage:
+      nextStatus === 'completed'
+        ? ''
+        : nextStatus === 'no_answer'
+          ? 'Customer did not answer'
+          : call.errorMessage,
+  });
+  await syncVoiceNotificationStatus(
+    call.billId,
+    notifStatus,
+    nextStatus === 'completed' ? '' : `Call status: ${twilioStatus}`,
+    String(req.body?.CallSid || call.providerCallSid || '')
+  );
+  res.status(200).send('OK');
+});
+
+// WhatsApp Delivery Status Webhooks (Meta Cloud API + Twilio WhatsApp)
+router.get('/webhooks/whatsapp', (req, res) => {
+  const verifyToken = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode === 'subscribe' && verifyToken && token === verifyToken) {
+    return res.status(200).send(String(challenge || ''));
+  }
+  res.status(403).json({ error: 'Webhook verification failed.' });
+});
+
+router.post('/webhooks/whatsapp', async (req, res) => {
+  try {
+    // Handle Meta Cloud API status updates
+    const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+    for (const entry of entries) {
+      for (const change of entry?.changes || []) {
+        for (const st of change?.value?.statuses || []) {
+          const msgId = String(st.id || '');
+          const status = String(st.status || '').toLowerCase();
+          if (!msgId) continue;
+          const matched = await db.findOne('notifications', { providerMessageId: msgId });
+          if (matched) {
+            const mapped =
+              status === 'read'
+                ? 'read'
+                : status === 'delivered'
+                  ? 'delivered'
+                  : status === 'failed'
+                    ? 'failed'
+                    : 'sent';
+            await db.updateById('notifications', matched.id, {
+              status: mapped,
+              deliveredAt: mapped === 'delivered' || mapped === 'read' ? new Date().toISOString() : matched.deliveredAt,
+              errorMessage: st?.errors?.[0]?.message || matched.errorMessage || '',
+            });
+          }
+        }
+      }
+    }
+
+    // Handle Twilio WhatsApp / SMS status callback
+    const twilioSid = String(req.body?.MessageSid || '');
+    const twilioStatus = String(req.body?.MessageStatus || '').toLowerCase();
+    if (twilioSid && twilioStatus) {
+      const matched = await db.findOne('notifications', { providerMessageId: twilioSid });
+      if (matched) {
+        const mapped =
+          twilioStatus === 'read'
+            ? 'read'
+            : twilioStatus === 'delivered'
+              ? 'delivered'
+              : ['failed', 'undelivered'].includes(twilioStatus)
+                ? 'failed'
+                : 'sent';
+        await db.updateById('notifications', matched.id, {
+          status: mapped,
+          deliveredAt: mapped === 'delivered' || mapped === 'read' ? new Date().toISOString() : matched.deliveredAt,
+          errorMessage: req.body?.ErrorMessage || matched.errorMessage || '',
+        });
+      }
+    }
+    res.status(200).send('OK');
+  } catch {
+    res.status(200).send('OK');
+  }
 });
 
 // ─── PAYMENTS & NOTIFICATIONS ─────────────────────────────────────────────────
@@ -690,7 +1316,8 @@ router.get('/payments', requireAuth, async (req, res) => {
       totalPending,
       paidBills: activeBills.filter((b) => b.paymentStatus === 'paid').length,
       partialBills: activeBills.filter((b) => b.paymentStatus === 'partially_paid').length,
-      unpaidBills: activeBills.filter((b) => b.paymentStatus === 'unpaid').length,
+      pendingConfirmationBills: activeBills.filter((b) => b.paymentStatus === 'pending').length,
+      unpaidBills: activeBills.filter((b) => b.paymentStatus === 'unpaid' || b.paymentStatus === 'failed').length,
     },
     bills: filteredBills,
     payments: filteredPayments,
@@ -698,22 +1325,104 @@ router.get('/payments', requireAuth, async (req, res) => {
 });
 
 router.get('/notifications', requireAuth, async (_req, res) => {
-  const notifications = await db.findAll('notifications');
+  const [notifications, scheduledCalls, bills, allItems] = await Promise.all([
+    db.findAll('notifications'),
+    db.findAll('scheduledCalls'),
+    db.findAll('bills'),
+    db.findAll('billItems'),
+  ]);
+
   notifications.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  res.json({ notifications, integrations: getIntegrationStatuses() });
+  scheduledCalls.sort((a, b) =>
+    String(b.scheduledFor || b.createdAt).localeCompare(String(a.scheduledFor || a.createdAt))
+  );
+
+  // Build unified Customer Purchase Activity rows
+  const itemsByBill = new Map<string, any[]>();
+  for (const it of allItems) {
+    if (!itemsByBill.has(it.billId)) itemsByBill.set(it.billId, []);
+    itemsByBill.get(it.billId)!.push(it);
+  }
+  const waByBill = new Map<string, any>();
+  for (const n of notifications) {
+    if (n.channel === 'whatsapp' && !waByBill.has(n.billId)) waByBill.set(n.billId, n);
+  }
+  const callByBill = new Map<string, any>();
+  for (const c of scheduledCalls) {
+    callByBill.set(c.billId, c);
+  }
+
+  const purchaseActivities = bills
+    .filter((b) => b.status !== 'cancelled')
+    .sort((a, b) => new Date(b.billDate).getTime() - new Date(a.billDate).getTime())
+    .slice(0, 120)
+    .map((b) => {
+      const billItems = itemsByBill.get(b.id) || [];
+      const metals = Array.from(new Set(billItems.map((i) => i.metalType)));
+      const totalGrams = roundWeight(billItems.reduce((s, i) => s + Number(i.netMetalWeight || 0), 0));
+      const wa = waByBill.get(b.id);
+      const call = callByBill.get(b.id);
+      return {
+        billId: b.id,
+        billDate: b.billDate,
+        invoiceNumber: b.invoiceNumber,
+        customerId: b.customerId,
+        customerName: b.customerSnapshot?.name || 'Customer',
+        customerPhone: b.customerSnapshot?.phone || '',
+        jewelleryPurchased: billItems.map((i) => i.itemName).join(', ') || 'Jewellery Item',
+        metalTypes: metals,
+        totalWeightGrams: totalGrams,
+        billAmount: b.grandTotal,
+        paymentStatus: b.paymentStatus,
+        paymentMethod: b.paymentMethod,
+        whatsappStatus: wa ? wa.status : 'not_sent',
+        whatsappError: wa?.errorMessage || '',
+        whatsappId: wa?.id || null,
+        callStatus: call ? call.status : 'not_scheduled',
+        callError: call?.errorMessage || '',
+        callId: call?.id || null,
+        callScheduledFor: call?.scheduledFor || null,
+      };
+    });
+
+  res.json({
+    notifications,
+    scheduledCalls,
+    purchaseActivities,
+    integrations: getIntegrationStatuses(),
+  });
 });
 
 router.post('/notifications/:id/retry', requireAuth, async (req, res) => {
   const note = await db.findById('notifications', String(req.params.id));
   if (!note) return res.status(404).json({ error: 'Notification not found.' });
 
+  if (note.channel === 'voice_call') {
+    const call = await db.findOne('scheduledCalls', { billId: note.billId });
+    if (!call) return res.status(404).json({ error: 'Associated scheduled voice call not found.' });
+    const result = await executeScheduledCall(call.id);
+    if (!result.ok) {
+      return res.status(502).json({ error: result.error, call: result.call });
+    }
+    return res.json({ ok: true, call: result.call });
+  }
+
+  const settings = await db.getSettings();
+  const bill = await db.findById('bills', note.billId);
   const dispatch =
     note.channel === 'whatsapp'
-      ? await dispatchWhatsAppMessage({ phone: note.phone, body: note.messageBody })
+      ? await dispatchWhatsAppMessage({
+          phone: note.phone,
+          body: note.messageBody,
+          provider: settings.whatsappProvider || 'meta_cloud',
+          pdfUrl: bill ? buildPublicPdfUrl(req, bill.publicToken) : undefined,
+          invoiceNumber: bill?.invoiceNumber,
+        })
       : await dispatchSmsMessage({ phone: note.phone, body: note.messageBody });
 
   const updated = await db.updateById('notifications', note.id, {
     status: dispatch.ok ? 'sent' : 'failed',
+    providerName: dispatch.providerName,
     providerMessageId: dispatch.providerMessageId || note.providerMessageId || '',
     errorMessage: dispatch.error || '',
     sentAt: dispatch.ok ? new Date().toISOString() : note.sentAt,
@@ -732,7 +1441,7 @@ const expenseSchema = z.object({
   category: z.string().trim().min(2).max(60),
   amount: z.coerce.number().positive(),
   expenseDate: z.string().optional(),
-  paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer']).default('cash'),
+  paymentMethod: paymentMethodSchema.default('cash'),
   notes: z.string().trim().max(300).optional().default(''),
 });
 
@@ -825,6 +1534,7 @@ router.get('/reports/dashboard', requireAuth, async (_req, res) => {
   const monthBills = activeBills.filter((b) => String(b.billDate).slice(0, 7) === monthKey);
 
   const todaySales = roundMoney(todayBills.reduce((s, b) => s + Number(b.grandTotal || 0), 0));
+  const todayMetals = aggregateMetalSales(todayBills, items);
   const monthlySales = roundMoney(monthBills.reduce((s, b) => s + Number(b.grandTotal || 0), 0));
   const pendingPayments = roundMoney(activeBills.reduce((s, b) => s + Number(b.balanceAmount || 0), 0));
 
@@ -845,7 +1555,6 @@ router.get('/reports/dashboard', requireAuth, async (_req, res) => {
     .filter((p) => p.metalType === 'silver')
     .reduce((s, p) => s + Number(p.stockQuantity || 0), 0);
 
-  // Latest gold & silver rates
   rates.sort((a, b) => new Date(b.effectiveAt).getTime() - new Date(a.effectiveAt).getTime());
   const latestMap = new Map<string, any>();
   const prevMap = new Map<string, any>();
@@ -862,7 +1571,6 @@ router.get('/reports/dashboard', requireAuth, async (_req, res) => {
     return { ...r, change, changePercent, ratePer10Gram: roundMoney(r.ratePerGram * 10) };
   });
 
-  // Last 14 days sales trend (from real bills only)
   const dailyTrend: { date: string; label: string; sales: number; gold: number; silver: number; bills: number }[] = [];
   for (let i = 13; i >= 0; i--) {
     const dt = new Date(now);
@@ -880,7 +1588,6 @@ router.get('/reports/dashboard', requireAuth, async (_req, res) => {
     });
   }
 
-  // Last 6 months revenue comparison (from real bills only)
   const monthlyComparison: { month: string; label: string; revenue: number; collected: number; bills: number }[] = [];
   for (let i = 5; i >= 0; i--) {
     const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
@@ -911,6 +1618,8 @@ router.get('/reports/dashboard', requireAuth, async (_req, res) => {
   res.json({
     kpis: {
       todaySales,
+      todayGoldSales: todayMetals.goldSales,
+      todaySilverSales: todayMetals.silverSales,
       todayBillsCount: todayBills.length,
       monthlySales,
       monthlyBillsCount: monthBills.length,
@@ -952,6 +1661,7 @@ async function buildSalesReport(start: Date, end: Date) {
   });
 
   const periodPayments = payments.filter((p) => {
+    if (p.status === 'pending' || p.status === 'failed') return false;
     const t = new Date(p.paymentDate).getTime();
     return t >= start.getTime() && t <= end.getTime();
   });
@@ -968,7 +1678,13 @@ async function buildSalesReport(start: Date, end: Date) {
 
   const metal = aggregateMetalSales(activeBills, items);
 
-  const methodTotals: Record<string, number> = { cash: 0, upi: 0, card: 0, bank_transfer: 0 };
+  const methodTotals: Record<string, number> = {
+    cash: 0,
+    upi: 0,
+    qr_code: 0,
+    card: 0,
+    bank_transfer: 0,
+  };
   for (const p of periodPayments) {
     methodTotals[p.paymentMethod] = roundMoney((methodTotals[p.paymentMethod] || 0) + Number(p.amount || 0));
   }
@@ -979,7 +1695,6 @@ async function buildSalesReport(start: Date, end: Date) {
   const totalTax = roundMoney(activeBills.reduce((s, b) => s + Number(b.taxAmount || 0), 0));
   const totalExpenses = roundMoney(periodExpenses.reduce((s, e) => s + Number(e.amount || 0), 0));
 
-  // Honest cost/profit calculation ONLY if product costPrices are recorded on sold items
   const prodCostMap = new Map<string, number>();
   for (const p of products) {
     if (Number(p.costPrice) > 0) prodCostMap.set(p.id, Number(p.costPrice));
@@ -1102,7 +1817,7 @@ router.get('/reports/export', requireAuth, async (req, res) => {
     ]);
     const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="goldcraft-rate-history.csv"');
+    res.setHeader('Content-Disposition', 'attachment; filename="shri-sidhi-vinayaka-rates.csv"');
     return res.send(csv);
   }
 
@@ -1111,13 +1826,13 @@ router.get('/reports/export', requireAuth, async (req, res) => {
   if (format === 'pdf') {
     const pdf = await generateSalesReportPdfBuffer({
       title: 'Sales & Revenue Report',
-      shopName: settings.shopName || 'GoldCraft Jewellers',
+      shopName: settings.shopName || 'Shri Sidhi Vinayaka',
       periodLabel: `${start.toLocaleDateString('en-IN')} – ${end.toLocaleDateString('en-IN')}`,
       summary: report.summary,
       bills: report.bills,
     });
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', 'attachment; filename="goldcraft-sales-report.pdf"');
+    res.setHeader('Content-Disposition', 'attachment; filename="shri-sidhi-vinayaka-sales-report.pdf"');
     return res.send(pdf);
   }
 
@@ -1128,8 +1843,9 @@ router.get('/reports/export', requireAuth, async (req, res) => {
     'Phone',
     'Subtotal_INR',
     'Discount_INR',
-    'Taxable_INR',
+    'AmountBeforeGST_INR',
     'GST_INR',
+    'RoundOff_INR',
     'GrandTotal_INR',
     'AmountPaid_INR',
     'Balance_INR',
@@ -1145,6 +1861,7 @@ router.get('/reports/export', requireAuth, async (req, res) => {
     b.discount,
     b.taxableAmount,
     b.taxAmount,
+    b.roundOff || 0,
     b.grandTotal,
     b.amountPaid,
     b.balanceAmount,
@@ -1153,7 +1870,7 @@ router.get('/reports/export', requireAuth, async (req, res) => {
   ]);
   const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="goldcraft-sales-report.csv"');
+  res.setHeader('Content-Disposition', 'attachment; filename="shri-sidhi-vinayaka-sales-report.csv"');
   res.send(csv);
 });
 
@@ -1169,9 +1886,32 @@ const shopSettingsSchema = z.object({
   openingHours: z.string().trim().max(120).optional(),
   logoUrl: safeImageUrl.optional(),
   thankYouMessage: z.string().trim().max(400).optional(),
+  upiId: z
+    .string()
+    .trim()
+    .max(100)
+    .refine((v) => v === '' || /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(v), 'Enter a valid UPI ID (e.g. shop@okicici)')
+    .optional(),
+  upiPayeeName: z.string().trim().max(100).optional(),
+  metalRateProvider: z.enum(['manual', 'goldapi', 'metalpriceapi', 'custom']).optional(),
+  metalRateApiEndpoint: z
+    .string()
+    .trim()
+    .max(300)
+    .refine(isSafeHttpsUrl, 'Rate API endpoint must be a valid public HTTPS URL')
+    .optional(),
+  whatsappProvider: z.enum(['meta_cloud', 'twilio_whatsapp']).optional(),
   congratulationsTemplate: z.string().trim().max(1500).optional(),
   smsSenderId: z.string().trim().max(20).optional(),
   whatsappTemplateName: z.string().trim().max(80).optional(),
+  aiCallEnabled: z.boolean().optional(),
+  aiCallDelayMinutes: z.coerce.number().int().min(1).max(180).optional(),
+  aiCallLanguage: z.string().trim().max(16).optional(),
+  aiCallVoiceName: z.string().trim().max(40).optional(),
+  aiCallScript: z.string().trim().max(1000).optional(),
+  aiCallWindowStartHour: z.coerce.number().int().min(6).max(22).optional(),
+  aiCallWindowEndHour: z.coerce.number().int().min(7).max(23).optional(),
+  notifyOnPurchase: z.boolean().optional(),
 });
 
 const billingSettingsSchema = z.object({
@@ -1183,6 +1923,7 @@ const billingSettingsSchema = z.object({
     .regex(/^[A-Za-z0-9-]+$/, 'Prefix may only contain letters, numbers, and hyphens')
     .optional(),
   nextInvoiceSequence: z.coerce.number().int().min(1).max(9999999).optional(),
+  defaultGstEnabled: z.boolean().optional(),
   defaultGstPercent: z.coerce.number().min(0).max(28).optional(),
   defaultGoldMakingType: z.enum(['per_gram', 'percentage', 'fixed']).optional(),
   defaultGoldMakingValue: z.coerce.number().min(0).max(100000).optional(),
@@ -1190,8 +1931,10 @@ const billingSettingsSchema = z.object({
   defaultSilverMakingValue: z.coerce.number().min(0).max(100000).optional(),
   defaultWastageType: z.enum(['percentage', 'weight']).optional(),
   defaultWastageValue: z.coerce.number().min(0).max(100).optional(),
+  defaultDiscount: z.coerce.number().min(0).max(1000000).optional(),
+  defaultRoundingMode: roundingModeSchema.optional(),
   roundOffEnabled: z.boolean().optional(),
-  defaultPaymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer']).optional(),
+  defaultPaymentMethod: paymentMethodSchema.optional(),
 });
 
 router.get('/settings/shop', requireAuth, async (_req, res) => {
@@ -1217,7 +1960,7 @@ router.put('/settings/shop', requireAuth, requireRole('admin'), async (req, res)
     entityId: current.id,
     userId: req.user!.id,
     userName: req.user!.name,
-    details: `Updated shop profile / messaging settings`,
+    details: `Updated shop profile / UPI / messaging / Kannada AI call settings`,
     ipAddress: req.ip,
   });
   res.json({ settings: updated });
@@ -1238,13 +1981,12 @@ router.put('/settings/billing', requireAuth, requireRole('admin'), async (req, r
     entityId: current.id,
     userId: req.user!.id,
     userName: req.user!.name,
-    details: `Updated billing rules (GST ${updated.defaultGstPercent}%, Prefix ${updated.invoicePrefix})`,
+    details: `Updated billing rules (GST ${updated.defaultGstPercent}%, Rounding ${updated.defaultRoundingMode}, Prefix ${updated.invoicePrefix})`,
     ipAddress: req.ip,
   });
   res.json({ settings: updated });
 });
 
-// Explicit Demo Data Controls (Admin only, clearly labelled sample records)
 router.post('/settings/demo-seed', requireAuth, requireRole('admin'), async (req, res) => {
   const result = await db.seedDemoData({ id: req.user!.id, name: req.user!.name });
   res.json(result);
@@ -1275,7 +2017,9 @@ router.get('/public/invoices/:token', publicInvoiceLimiter, async (req, res) => 
   }
   const items = await db.findWhere('billItems', { billId: bill.id });
 
-  // Return strictly scoped single-invoice projection (never expose other customer IDs, history, or internal metadata)
+  const upiUri = bill.upiPaymentLink || '';
+  const upiQrDataUrl = upiUri && Number(bill.balanceAmount) > 0 ? await generateUpiQrDataUrl(upiUri) : '';
+
   res.json({
     invoice: {
       invoiceNumber: bill.invoiceNumber,
@@ -1288,16 +2032,20 @@ router.get('/public/invoices/:token', publicInvoiceLimiter, async (req, res) => 
       subtotal: bill.subtotal,
       discount: bill.discount,
       taxableAmount: bill.taxableAmount,
+      gstEnabled: bill.gstEnabled !== false,
       gstPercent: bill.gstPercent,
       cgstAmount: bill.cgstAmount,
       sgstAmount: bill.sgstAmount,
       taxAmount: bill.taxAmount,
+      roundingMode: bill.roundingMode || 'none',
       roundOff: bill.roundOff,
       grandTotal: bill.grandTotal,
       amountPaid: bill.amountPaid,
       balanceAmount: bill.balanceAmount,
       paymentMethod: bill.paymentMethod,
       paymentStatus: bill.paymentStatus,
+      upiPaymentLink: Number(bill.balanceAmount) > 0 ? upiUri : '',
+      upiQrDataUrl,
       remarks: bill.remarks || '',
       items: items.map((it) => ({
         id: it.id,

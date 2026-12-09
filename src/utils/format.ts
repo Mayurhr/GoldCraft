@@ -48,6 +48,8 @@ export function formatPaymentMethod(method: string | undefined): string {
       return 'Cash';
     case 'upi':
       return 'UPI';
+    case 'qr_code':
+      return 'QR Code (UPI)';
     case 'card':
       return 'Card';
     case 'bank_transfer':
@@ -60,9 +62,14 @@ export function formatPaymentMethod(method: string | undefined): string {
 export function formatPaymentStatus(status: string | undefined): { label: string; className: string } {
   switch (status) {
     case 'paid':
+    case 'confirmed':
       return { label: 'Paid', className: 'text-[#15803D] font-medium' };
     case 'partially_paid':
       return { label: 'Partially Paid', className: 'text-[#B45309] font-medium' };
+    case 'pending':
+      return { label: 'Pending Verification', className: 'text-[#B45309] font-medium' };
+    case 'failed':
+      return { label: 'Failed', className: 'text-[#B91C1C] font-medium' };
     case 'unpaid':
       return { label: 'Unpaid', className: 'text-[#B91C1C] font-medium' };
     default:
@@ -80,5 +87,21 @@ export function formatStockStatus(status: string | undefined): { label: string; 
       return { label: 'Sold Out', className: 'text-[#B91C1C] font-medium' };
     default:
       return { label: status || '—', className: 'text-[#57534E]' };
+  }
+}
+
+export function formatRoundingMode(mode: string | undefined): string {
+  switch (mode) {
+    case 'down_10':
+      return 'Round down to ₹10';
+    case 'down_100':
+      return 'Round down to ₹100';
+    case 'down_1000':
+      return 'Round down to ₹1000';
+    case 'nearest_1':
+      return 'Nearest ₹1';
+    case 'none':
+    default:
+      return 'Exact (No rounding)';
   }
 }

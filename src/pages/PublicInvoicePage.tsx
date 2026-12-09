@@ -33,6 +33,7 @@ interface PublicInvoiceData {
   subtotal: number;
   discount: number;
   taxableAmount: number;
+  gstEnabled?: boolean;
   gstPercent: number;
   cgstAmount: number;
   sgstAmount: number;
@@ -43,6 +44,8 @@ interface PublicInvoiceData {
   balanceAmount: number;
   paymentMethod: string;
   paymentStatus: string;
+  upiPaymentLink?: string;
+  upiQrDataUrl?: string;
   remarks: string;
   items: {
     id: string;
@@ -157,25 +160,18 @@ export function PublicInvoicePage() {
           {/* Header Band */}
           <header className="bg-[#111110] text-[#FAF8F3] p-6 sm:p-8 border-b-[3px] border-[#D4AF5A] flex flex-col sm:flex-row sm:items-start justify-between gap-6">
             <div>
-              {invoice.shop.logoUrl ? (
                 <div className="flex items-center gap-3 mb-2">
-                  <SafeImage
-                    src={invoice.shop.logoUrl}
-                    alt={invoice.shop.shopName || 'Shop logo'}
-                    className="w-10 h-10 object-contain"
-                  />
-                  <span className="font-display text-3xl font-semibold">
-                    {invoice.shop.shopName || 'GoldCraft'}
+                  {invoice.shop.logoUrl ? (
+                    <SafeImage
+                      src={invoice.shop.logoUrl}
+                      alt={invoice.shop.shopName || 'Shri Sidhi Vinayaka'}
+                      className="w-10 h-10 object-contain"
+                    />
+                  ) : null}
+                  <span className="font-display text-3xl font-semibold text-[#FAF8F3]">
+                    {invoice.shop.shopName || 'Shri Sidhi Vinayaka'}
                   </span>
                 </div>
-              ) : (
-                <div className="mb-2">
-                  <BrandLogo size="lg" tone="light" />
-                </div>
-              )}
-              {invoice.shop.shopName && invoice.shop.shopName !== 'GoldCraft' && !invoice.shop.logoUrl && (
-                <p className="text-sm text-[#FAF8F3] font-medium">{invoice.shop.shopName}</p>
-              )}
               <p className="text-xs text-[#D4AF5A]">{invoice.shop.tagline}</p>
               <p className="text-xs text-[#C8C3B8] mt-2 max-w-sm leading-relaxed">
                 {invoice.shop.address}
@@ -187,7 +183,11 @@ export function PublicInvoicePage() {
 
             <div className="sm:text-right">
               <p className="text-xs font-medium text-[#D4AF5A]">
-                {invoice.status === 'cancelled' ? 'Cancelled Invoice' : 'Tax Invoice'}
+                {invoice.status === 'cancelled'
+                  ? 'Cancelled Invoice'
+                  : invoice.gstEnabled === false
+                    ? 'Retail Invoice'
+                    : 'Tax Invoice'}
               </p>
               <p className="num text-xl font-semibold text-white mt-1">{invoice.invoiceNumber}</p>
               <p className="text-xs text-[#C8C3B8] mt-1">{formatDateTime(invoice.billDate)}</p>
@@ -312,10 +312,34 @@ export function PublicInvoicePage() {
               )}
               <p className="font-display italic text-base text-[#111110]">
                 {invoice.shop.thankYouMessage ||
-                  'Thank you for choosing GoldCraft. We wish you happiness and lasting prosperity.'}
+                  'Thank you for choosing Shri Sidhi Vinayaka. We wish you happiness and lasting prosperity.'}
               </p>
               {invoice.shop.openingHours && (
                 <p className="text-[11px] text-[#78716C]">Hours: {invoice.shop.openingHours}</p>
+              )}
+
+              {invoice.balanceAmount > 0 && invoice.upiQrDataUrl && invoice.status !== 'cancelled' && (
+                <div className="mt-3 p-3 bg-white border border-[#E5DEC9] flex items-center gap-3">
+                  <img
+                    src={invoice.upiQrDataUrl}
+                    alt="UPI Payment QR"
+                    className="w-24 h-24 border border-[#E5DEC9] shrink-0"
+                  />
+                  <div className="space-y-1.5">
+                    <p className="font-semibold text-[#111110]">Pay Balance via UPI</p>
+                    <p className="text-[11px] text-[#78716C]">
+                      Shop staff will confirm receipt once paid.
+                    </p>
+                    {invoice.upiPaymentLink && (
+                      <a
+                        href={invoice.upiPaymentLink}
+                        className="inline-block px-3 py-1 bg-[#111110] text-white text-[11px] font-medium"
+                      >
+                        Open UPI App
+                      </a>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -326,29 +350,38 @@ export function PublicInvoicePage() {
               </div>
               {invoice.discount > 0 && (
                 <div className="flex justify-between">
-                  <dt className="text-[#57534E]">Total Discount</dt>
+                  <dt className="text-[#57534E]">Discount</dt>
                   <dd className="num text-[#15803D]">- {formatInr(invoice.discount)}</dd>
                 </div>
               )}
               <div className="flex justify-between">
-                <dt className="text-[#57534E]">Taxable Amount</dt>
+                <dt className="text-[#57534E]">Amount Before GST</dt>
                 <dd className="num">{formatInr(invoice.taxableAmount)}</dd>
               </div>
-              <div className="flex justify-between">
-                <dt className="text-[#78716C]">
-                  CGST ({((invoice.gstPercent || 3) / 2).toFixed(2)}%)
-                </dt>
-                <dd className="num">{formatInr(invoice.cgstAmount)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-[#78716C]">
-                  SGST ({((invoice.gstPercent || 3) / 2).toFixed(2)}%)
-                </dt>
-                <dd className="num">{formatInr(invoice.sgstAmount)}</dd>
-              </div>
+              {invoice.gstEnabled === false ? (
+                <div className="flex justify-between">
+                  <dt className="text-[#78716C]">GST</dt>
+                  <dd className="text-[#78716C]">Not Applied</dd>
+                </div>
+              ) : (
+                <>
+                  <div className="flex justify-between">
+                    <dt className="text-[#78716C]">
+                      CGST ({((invoice.gstPercent || 3) / 2).toFixed(2)}%)
+                    </dt>
+                    <dd className="num">{formatInr(invoice.cgstAmount)}</dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-[#78716C]">
+                      SGST ({((invoice.gstPercent || 3) / 2).toFixed(2)}%)
+                    </dt>
+                    <dd className="num">{formatInr(invoice.sgstAmount)}</dd>
+                  </div>
+                </>
+              )}
               {invoice.roundOff !== 0 && (
                 <div className="flex justify-between">
-                  <dt className="text-[#78716C]">Round Off</dt>
+                  <dt className="text-[#78716C]">Rounding Adjustment</dt>
                   <dd className="num">
                     {invoice.roundOff > 0 ? '+' : ''}
                     {formatInr(invoice.roundOff)}

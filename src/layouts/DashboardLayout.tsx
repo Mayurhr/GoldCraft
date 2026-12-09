@@ -133,7 +133,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
         <div className="px-3 py-2 mb-1">
           <p className="text-[13px] font-medium text-[#FAF8F3] truncate">{user?.name}</p>
           <p className="text-[11.5px] text-[#A8A298] capitalize truncate">
-            {user?.role} · {status?.shopName || 'GoldCraft'}
+            {user?.role} · {status?.shopName || 'Shri Sidhi Vinayaka'}
           </p>
         </div>
         <button
@@ -186,7 +186,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-[#78716C] hidden sm:inline whitespace-nowrap">
-                {status?.shopName || 'GoldCraft'}
+                {status?.shopName || 'Shri Sidhi Vinayaka'}
               </span>
               <span className="text-[#D6CEBC] hidden sm:inline" aria-hidden="true">
                 /

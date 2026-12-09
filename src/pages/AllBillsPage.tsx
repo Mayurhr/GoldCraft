@@ -33,6 +33,8 @@ interface BillDetail {
   notifications: NotificationRecord[];
   publicInvoiceUrl: string;
   preparedMessage: string;
+  upiPaymentLink?: string;
+  upiQrDataUrl?: string;
 }
 
 export function AllBillsPage() {
@@ -136,6 +138,39 @@ export function AllBillsPage() {
     }
   };
 
+  const handleConfirmPendingPayment = async (paymentId: string) => {
+    setPayBusy(true);
+    try {
+      await apiRequest(`/payments/${paymentId}/confirm`, {
+        method: 'POST',
+        body: { transactionReference: payRef.trim() },
+      });
+      toast.success('Pending QR/UPI payment confirmed.');
+      setPayRef('');
+      if (detail) await Promise.all([openDetail(detail.bill.id), loadBills()]);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to confirm payment.');
+    } finally {
+      setPayBusy(false);
+    }
+  };
+
+  const handleFailPendingPayment = async (paymentId: string) => {
+    setPayBusy(true);
+    try {
+      await apiRequest(`/payments/${paymentId}/fail`, {
+        method: 'POST',
+        body: { reason: 'Marked failed by staff' },
+      });
+      toast.info('Pending payment marked Failed.');
+      if (detail) await Promise.all([openDetail(detail.bill.id), loadBills()]);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to update payment status.');
+    } finally {
+      setPayBusy(false);
+    }
+  };
+
   const handleCancelInvoice = async () => {
     if (!detail || cancelReason.trim().length < 4) {
       toast.error('Please enter a cancellation reason (minimum 4 characters).');
@@ -216,8 +251,10 @@ export function AllBillsPage() {
           {[
             { v: '', label: 'All Payments' },
             { v: 'paid', label: 'Paid' },
+            { v: 'pending', label: 'Pending' },
             { v: 'partially_paid', label: 'Partial' },
             { v: 'unpaid', label: 'Unpaid' },
+            { v: 'failed', label: 'Failed' },
           ].map((t) => (
             <button
               key={t.label}
@@ -554,8 +591,23 @@ export function AllBillsPage() {
             </div>
 
             {/* Totals Summary */}
-            <div className="flex justify-end">
-              <dl className="w-full sm:w-72 space-y-1.5 text-xs">
+            <div className="flex flex-col sm:flex-row justify-between gap-4 items-start">
+              {detail.bill.status === 'finalized' &&
+                detail.bill.balanceAmount > 0 &&
+                detail.upiQrDataUrl && (
+                  <div className="flex items-center gap-3 p-3 bg-[#FAF8F3] border border-[#E5DEC9]">
+                    <img
+                      src={detail.upiQrDataUrl}
+                      alt="UPI QR"
+                      className="w-24 h-24 border border-[#E5DEC9] bg-white p-1 shrink-0"
+                    />
+                    <div className="text-[11px] text-[#57534E] space-y-1 max-w-[180px]">
+                      <p className="font-semibold text-[#111110]">Scan UPI QR to Pay</p>
+                      <p>Pending receipt verification. Never auto-confirmed.</p>
+                    </div>
+                  </div>
+                )}
+              <dl className="w-full sm:w-72 space-y-1.5 text-xs sm:ml-auto">
                 <div className="flex justify-between">
                   <dt className="text-[#57534E]">Subtotal</dt>
                   <dd className="num">{formatInr(detail.bill.subtotal)}</dd>
@@ -565,9 +617,22 @@ export function AllBillsPage() {
                   <dd className="num text-[#15803D]">- {formatInr(detail.bill.discount)}</dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-[#57534E]">GST ({detail.bill.gstPercent}%)</dt>
+                  <dt className="text-[#57534E]">
+                    {detail.bill.gstEnabled === false
+                      ? 'GST (Not applied)'
+                      : `GST (${detail.bill.gstPercent}%)`}
+                  </dt>
                   <dd className="num">{formatInr(detail.bill.taxAmount)}</dd>
                 </div>
+                {detail.bill.roundOff !== 0 && (
+                  <div className="flex justify-between">
+                    <dt className="text-[#57534E]">Rounding Adjustment</dt>
+                    <dd className="num">
+                      {detail.bill.roundOff > 0 ? '+' : ''}
+                      {formatInr(detail.bill.roundOff)}
+                    </dd>
+                  </div>
+                )}
                 <div className="flex justify-between font-semibold text-sm pt-2 border-t border-[#E5DEC9]">
                   <dt>Grand Total</dt>
                   <dd className="num">{formatInr(detail.bill.grandTotal)}</dd>
@@ -582,6 +647,50 @@ export function AllBillsPage() {
                 </div>
               </dl>
             </div>
+
+            {/* Pending QR / UPI Verification Box */}
+            {detail.payments.some((p) => p.status === 'pending') && (
+              <div className="p-4 bg-[#FEFCE8] border border-[#FDE047] space-y-2.5 text-xs">
+                <p className="font-semibold text-[#854D0E]">
+                  Pending QR / UPI Payment Confirmation
+                </p>
+                {detail.payments
+                  .filter((p) => p.status === 'pending')
+                  .map((p) => (
+                    <div key={p.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+                      <span>
+                        <strong className="num">{formatInr(p.amount)}</strong> via{' '}
+                        {formatPaymentMethod(p.paymentMethod)} · Initiated {formatDateTime(p.paymentDate)}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={payRef}
+                          onChange={(e) => setPayRef(e.target.value)}
+                          placeholder="UTR ref (opt.)"
+                          className="px-2 py-1 bg-white border border-[#E5DEC9] w-32"
+                        />
+                        <button
+                          type="button"
+                          disabled={payBusy}
+                          onClick={() => handleConfirmPendingPayment(p.id)}
+                          className="px-3 py-1 bg-[#15803D] text-white font-medium disabled:opacity-50"
+                        >
+                          Confirm Paid
+                        </button>
+                        <button
+                          type="button"
+                          disabled={payBusy}
+                          onClick={() => handleFailPendingPayment(p.id)}
+                          className="px-2.5 py-1 border border-[#FECACA] bg-white text-[#B91C1C]"
+                        >
+                          Fail
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
 
             {/* Record Additional Payment */}
             {detail.bill.status === 'finalized' && detail.bill.balanceAmount > 0 && (
@@ -610,8 +719,9 @@ export function AllBillsPage() {
                     onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
                     className="px-2.5 py-1.5 text-xs bg-white border border-[#E5DEC9]"
                   >
-                    <option value="upi">UPI</option>
                     <option value="cash">Cash</option>
+                    <option value="upi">UPI</option>
+                    <option value="qr_code">QR Code (UPI)</option>
                     <option value="card">Card</option>
                     <option value="bank_transfer">Bank Transfer</option>
                   </select>
@@ -627,7 +737,7 @@ export function AllBillsPage() {
                     disabled={payBusy}
                     className="px-3 py-1.5 text-xs font-medium bg-[#A67C2E] text-white hover:bg-[#8C6621] disabled:opacity-50"
                   >
-                    {payBusy ? 'Saving…' : 'Record Payment'}
+                    {payBusy ? 'Saving…' : payMethod === 'qr_code' ? 'Generate Pending QR' : 'Record Payment'}
                   </button>
                 </div>
               </form>
